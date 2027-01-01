@@ -60,6 +60,7 @@ import { refreshRebootButton, setupReboot } from './features/reboot.js';
 import { refreshSSHSettings, setupSSHSettings } from './features/ssh.js';
 import { refreshCalibrationButton, setupCalibration } from './features/calibration.js';
 import { loadSpoolmanConfig, setupSpoolmanHandlers } from './features/spoolman.js';
+import { setupOrcaSyncHandlers } from './features/orca-sync.js';
 import { $, hideElement, showElement } from './shared/dom.js';
 import { initializeLucideIcons } from './shared/icons.js';
 import { DialogHandlers, setupDialogEventHandlers } from './ui/dialogs.js';
@@ -509,6 +510,7 @@ async function initialize(): Promise<void> {
   setupMaterialMatchingHandlers();
   setupJobUpload();
   setupSpoolmanHandlers();
+  setupOrcaSyncHandlers();
   setupMaterialStationCard();
   setupFileManager();
   setupCalibration();
