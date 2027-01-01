@@ -11,7 +11,7 @@
  * so future upstream merges from Parallel-7/FlashForgeUI-Electron stay conflict-free.
  */
 
-import { apiRequest } from '../core/Transport.js';
+import { apiRequest, onStatusUpdate } from '../core/Transport.js';
 import { showToast } from '../shared/dom.js';
 import { initializeLucideIcons } from '../shared/icons.js';
 import { getCurrentContextId } from './context-switching.js';
@@ -46,6 +46,19 @@ let initialized = false;
 let currentStatus: OrcaSyncStatusResponse | null = null;
 let cameraExpanded = false;
 let cameraBackdrop: HTMLDivElement | null = null;
+
+// HD Thumbnail cache keyed by jobName
+interface HdThumbResponse {
+  success: boolean;
+  dataUrl?: string;
+  width?: number;
+  height?: number;
+}
+let activeJobName = '';
+let activeTotalLayers = 0;
+let hdThumbJob = '';
+let hdThumbDataUrl: string | null = null;
+let hdThumbInFlight = false;
 
 function injectStyles(): void {
   if (document.getElementById('orca-sync-styles')) {
@@ -511,6 +524,64 @@ async function applyOrcaSync(relaunchOrca: boolean): Promise<void> {
   }
 }
 
+function applyHdThumbnailToDom(): void {
+  if (!hdThumbDataUrl || !activeJobName || hdThumbJob !== activeJobName) {
+    return;
+  }
+  const previewContainer = document.querySelector<HTMLElement>('[data-component-id="model-preview"] .panel-content');
+  if (!previewContainer) {
+    return;
+  }
+  const img = previewContainer.querySelector<HTMLImageElement>('img');
+  if (!img) {
+    return;
+  }
+  if (img.dataset.orcaHd !== activeJobName || img.src !== hdThumbDataUrl) {
+    img.src = hdThumbDataUrl;
+    img.dataset.orcaHd = activeJobName;
+    img.style.objectFit = 'contain';
+  }
+}
+
+async function ensureHdThumbnail(jobName: string, totalLayers: number): Promise<void> {
+  if (!jobName) {
+    activeJobName = '';
+    activeTotalLayers = 0;
+    return;
+  }
+  activeJobName = jobName;
+  activeTotalLayers = totalLayers;
+
+  if (hdThumbJob === jobName) {
+    applyHdThumbnailToDom();
+    return;
+  }
+  if (hdThumbInFlight) {
+    return;
+  }
+
+  hdThumbInFlight = true;
+  try {
+    const contextId = getCurrentContextId();
+    const params = new URLSearchParams({ jobName });
+    if (totalLayers > 0) {
+      params.set('totalLayers', String(totalLayers));
+    }
+    if (contextId) {
+      params.set('contextId', contextId);
+    }
+    const res = await apiRequest<HdThumbResponse>(`/api/orca-sync/hd-thumbnail?${params.toString()}`);
+    hdThumbJob = jobName;
+    hdThumbDataUrl = res.success && res.dataUrl ? res.dataUrl : null;
+    applyHdThumbnailToDom();
+  } catch {
+    hdThumbJob = jobName;
+    hdThumbDataUrl = null;
+  } finally {
+    hdThumbInFlight = false;
+  }
+}
+
 export function setupOrcaSyncHandlers(): void {
   if (initialized) {
     return;
@@ -520,9 +591,29 @@ export function setupOrcaSyncHandlers(): void {
   injectButtonAndModal();
   attachCameraExpandButton();
 
-  // Re-attach Camera Expand button whenever GridStack re-renders panels
+  onStatusUpdate((status) => {
+    const job = (status.jobName || '').trim();
+    const layers = typeof status.totalLayers === 'number' ? status.totalLayers : 0;
+    if (job) {
+      void ensureHdThumbnail(job, layers);
+    } else {
+      activeJobName = '';
+      activeTotalLayers = 0;
+    }
+  });
+
+  // Re-attach Camera Expand button and keep HD preview applied whenever panels re-render
   const observer = new MutationObserver(() => {
     attachCameraExpandButton();
+    if (activeJobName && hdThumbJob === activeJobName && hdThumbDataUrl) {
+      applyHdThumbnailToDom();
+    } else if (!activeJobName) {
+      const currentJobEl = document.getElementById('current-job');
+      const domJob = currentJobEl?.textContent?.trim() || '';
+      if (domJob && domJob !== 'No active job' && domJob !== '--') {
+        void ensureHdThumbnail(domJob, activeTotalLayers);
+      }
+    }
   });
   observer.observe(document.body, { childList: true, subtree: true });
 

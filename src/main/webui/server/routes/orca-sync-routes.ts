@@ -12,6 +12,7 @@ import * as crypto from 'crypto';
 import { app } from 'electron';
 import type { Response, Router } from 'express';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { promisify } from 'util';
 import { toAppError } from '../../../utils/error.utils.js';
@@ -460,4 +461,225 @@ export function registerOrcaSyncRoutes(router: Router, deps: RouteDependencies):
       return sendErrorResponse(res, 500, appError.message);
     }
   });
+
+  router.get('/orca-sync/hd-thumbnail', async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      let jobName = typeof req.query.jobName === 'string' ? req.query.jobName.trim() : '';
+      let totalLayers = typeof req.query.totalLayers === 'string' ? Number.parseInt(req.query.totalLayers, 10) : 0;
+
+      if (!jobName) {
+        const contextResult = resolveContext(req, deps, { requireBackendReady: true });
+        if (contextResult.success) {
+          const statusRes = await deps.backendManager.getPrinterStatus(contextResult.contextId);
+          const status = statusRes.status as { currentJob?: string; totalLayers?: number } | undefined;
+          if (status?.currentJob) {
+            jobName = status.currentJob;
+          }
+          if (!totalLayers && typeof status?.totalLayers === 'number') {
+            totalLayers = status.totalLayers;
+          }
+        }
+      }
+
+      if (!jobName) {
+        return res.json({ success: false, error: 'No active job' });
+      }
+
+      const match = findOrcaHdThumbnail(jobName, Number.isFinite(totalLayers) ? totalLayers : 0);
+      if (!match) {
+        return res.json({ success: false, error: 'No matching OrcaSlicer HD thumbnail found' });
+      }
+
+      return res.json({
+        success: true,
+        jobName,
+        width: match.width,
+        height: match.height,
+        dataUrl: `data:image/png;base64,${match.base64}`,
+      });
+    } catch (error) {
+      const appError = toAppError(error);
+      return sendErrorResponse(res, 500, appError.message);
+    }
+  });
+}
+
+interface HdThumbCandidate {
+  filePath: string;
+  mtimeMs: number;
+  sessionDir: string;
+}
+
+interface ExtractedThumb {
+  width: number;
+  height: number;
+  base64: string;
+}
+
+function collectRecentOrcaTempGcodes(maxFiles = 12): HdThumbCandidate[] {
+  const baseDir = path.join(os.tmpdir(), 'orcaslicer_model');
+  if (!fs.existsSync(baseDir)) {
+    return [];
+  }
+
+  const candidates: HdThumbCandidate[] = [];
+  try {
+    const dayDirs = fs
+      .readdirSync(baseDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => path.join(baseDir, d.name));
+
+    for (const dayDir of dayDirs) {
+      let sessions: fs.Dirent[] = [];
+      try {
+        sessions = fs.readdirSync(dayDir, { withFileTypes: true }).filter((d) => d.isDirectory());
+      } catch {
+        continue;
+      }
+
+      for (const session of sessions) {
+        const sessionDir = path.join(dayDir, session.name);
+        const metaDir = path.join(sessionDir, 'Metadata');
+        if (!fs.existsSync(metaDir)) {
+          continue;
+        }
+        try {
+          for (const entry of fs.readdirSync(metaDir)) {
+            if (!entry.toLowerCase().endsWith('.gcode')) {
+              continue;
+            }
+            const fullPath = path.join(metaDir, entry);
+            const stat = fs.statSync(fullPath);
+            candidates.push({ filePath: fullPath, mtimeMs: stat.mtimeMs, sessionDir });
+          }
+        } catch {
+          // ignore unreadable metadata directory
+        }
+      }
+    }
+  } catch {
+    return [];
+  }
+
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return candidates.slice(0, maxFiles);
+}
+
+function readGcodeHeaderChunk(filePath: string, maxBytes = 327680): string {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buf = Buffer.alloc(maxBytes);
+    const bytesRead = fs.readSync(fd, buf, 0, maxBytes, 0);
+    return buf.toString('utf8', 0, bytesRead);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function extractLargestPngThumbnail(header: string): ExtractedThumb | null {
+  const regex = /;\s*thumbnail begin\s+(\d+)x(\d+)\s+\d+\r?\n([\s\S]*?);\s*thumbnail end/gi;
+  let best: ExtractedThumb | null = null;
+  let match: RegExpExecArray | null = regex.exec(header);
+
+  while (match !== null) {
+    const width = Number.parseInt(match[1], 10);
+    const height = Number.parseInt(match[2], 10);
+    const rawBody = match[3]
+      .split(/\r?\n/)
+      .map((line) => line.replace(/^;\s*/, '').trim())
+      .join('');
+
+    if (width > 0 && height > 0 && rawBody.length > 64) {
+      if (!best || width * height > best.width * best.height) {
+        best = { width, height, base64: rawBody };
+      }
+    }
+    match = regex.exec(header);
+  }
+
+  return best;
+}
+
+function buildCompactTimeToken(header: string): string | null {
+  const m = header.match(/;\s*estimated printing time[^=]*=\s*(.+)/i);
+  if (!m) {
+    return null;
+  }
+  const raw = m[1].trim();
+  const d = raw.match(/(\d+)\s*d/i)?.[1];
+  const h = raw.match(/(\d+)\s*h/i)?.[1];
+  const min = raw.match(/(\d+)\s*m/i)?.[1];
+  const s = raw.match(/(\d+)\s*s/i)?.[1];
+  let out = '';
+  if (d && Number(d) > 0) out += `${Number(d)}d`;
+  if (h && Number(h) > 0) out += `${Number(h)}h`;
+  if (min && Number(min) > 0) out += `${Number(min)}m`;
+  if (s && Number(s) > 0 && !d && !h) out += `${Number(s)}s`;
+  return out || null;
+}
+
+function getSessionModelNames(sessionDir: string): string[] {
+  const objDir = path.join(sessionDir, '3D', 'Objects');
+  if (!fs.existsSync(objDir)) {
+    return [];
+  }
+  try {
+    return fs
+      .readdirSync(objDir)
+      .filter((f) => f.toLowerCase().endsWith('.model'))
+      .map((f) => f.replace(/_\d+\.model$/i, '').replace(/\.model$/i, '').trim().toLowerCase())
+      .filter((n) => n.length >= 3);
+  } catch {
+    return [];
+  }
+}
+
+function findOrcaHdThumbnail(jobName: string, totalLayers: number): ExtractedThumb | null {
+  const candidates = collectRecentOrcaTempGcodes(12);
+  if (candidates.length === 0) {
+    return null;
+  }
+
+  const jobLower = jobName.toLowerCase();
+  let bestScore = 0;
+  let bestThumb: ExtractedThumb | null = null;
+
+  for (const cand of candidates) {
+    let header = '';
+    try {
+      header = readGcodeHeaderChunk(cand.filePath);
+    } catch {
+      continue;
+    }
+
+    const thumb = extractLargestPngThumbnail(header);
+    if (!thumb || (thumb.width <= 110 && thumb.height <= 110)) {
+      continue;
+    }
+
+    let score = 0;
+    const timeToken = buildCompactTimeToken(header);
+    if (timeToken && jobLower.includes(timeToken.toLowerCase())) {
+      score += 5;
+    }
+
+    const layerMatch = header.match(/;\s*total layer number:\s*(\d+)/i);
+    const fileLayers = layerMatch ? Number.parseInt(layerMatch[1], 10) : 0;
+    if (totalLayers > 0 && fileLayers === totalLayers) {
+      score += 4;
+    }
+
+    const modelNames = getSessionModelNames(cand.sessionDir);
+    if (modelNames.some((name) => jobLower.includes(name))) {
+      score += 3;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestThumb = thumb;
+    }
+  }
+
+  // Require at least one strong signal (time match, layer match, or model name match)
+  return bestScore >= 3 ? bestThumb : null;
 }
