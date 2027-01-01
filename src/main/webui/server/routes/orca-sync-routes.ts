@@ -496,7 +496,9 @@ export function registerOrcaSyncRoutes(router: Router, deps: RouteDependencies):
         width: match.width,
         height: match.height,
         source: match.source,
-        dataUrl: `data:image/png;base64,${match.base64}`,
+        dataUrl: match.base64 ? `data:image/png;base64,${match.base64}` : undefined,
+        estimatedWeight: match.weightGrams,
+        estimatedLength: match.lengthMeters,
       });
     } catch (error) {
       const appError = toAppError(error);
@@ -518,7 +520,17 @@ interface ExtractedThumb {
   height: number;
   base64: string;
   mtimeMs: number;
+  weightGrams?: number;
+  lengthMeters?: number;
   source?: 'live' | 'cache';
+}
+
+interface CachedThumbMeta {
+  width?: number;
+  height?: number;
+  mtimeMs?: number;
+  weightGrams?: number;
+  lengthMeters?: number;
 }
 
 let hdCaptureTimerStarted = false;
@@ -527,10 +539,18 @@ function getHdThumbCacheDir(): string {
   return path.join(app.getPath('userData'), 'hd-thumbnails');
 }
 
-function getHdThumbCacheFile(jobName: string): string {
+function getHdThumbCacheBase(jobName: string): string {
   const safe = jobName.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 120);
   const hash = crypto.createHash('md5').update(jobName, 'utf8').digest('hex').slice(0, 8);
-  return path.join(getHdThumbCacheDir(), `${safe}_${hash}.png`);
+  return path.join(getHdThumbCacheDir(), `${safe}_${hash}`);
+}
+
+function getHdThumbCacheFile(jobName: string): string {
+  return `${getHdThumbCacheBase(jobName)}.png`;
+}
+
+function getHdThumbMetaFile(jobName: string): string {
+  return `${getHdThumbCacheBase(jobName)}.meta.json`;
 }
 
 function readPngDimensions(buf: Buffer): { width: number; height: number } {
@@ -546,11 +566,23 @@ function readPngDimensions(buf: Buffer): { width: number; height: number } {
 function saveHdThumbToCache(jobName: string, thumb: ExtractedThumb): void {
   try {
     const cacheFile = getHdThumbCacheFile(jobName);
+    const metaFile = getHdThumbMetaFile(jobName);
     fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
-    const buf = Buffer.from(thumb.base64, 'base64');
-    fs.writeFileSync(cacheFile, buf);
     const mtime = new Date(thumb.mtimeMs);
-    fs.utimesSync(cacheFile, mtime, mtime);
+    if (thumb.base64) {
+      const buf = Buffer.from(thumb.base64, 'base64');
+      fs.writeFileSync(cacheFile, buf);
+      fs.utimesSync(cacheFile, mtime, mtime);
+    }
+    const meta: CachedThumbMeta = {
+      width: thumb.width,
+      height: thumb.height,
+      mtimeMs: thumb.mtimeMs,
+      weightGrams: thumb.weightGrams,
+      lengthMeters: thumb.lengthMeters,
+    };
+    fs.writeFileSync(metaFile, `${JSON.stringify(meta)}\n`, 'utf8');
+    fs.utimesSync(metaFile, mtime, mtime);
   } catch {
     // Non-fatal cache write error
   }
@@ -559,20 +591,51 @@ function saveHdThumbToCache(jobName: string, thumb: ExtractedThumb): void {
 function loadHdThumbFromCache(jobName: string): ExtractedThumb | null {
   try {
     const cacheFile = getHdThumbCacheFile(jobName);
-    if (!fs.existsSync(cacheFile)) {
+    const metaFile = getHdThumbMetaFile(jobName);
+    let base64 = '';
+    let width = 0;
+    let height = 0;
+    let mtimeMs = 0;
+    let weightGrams: number | undefined;
+    let lengthMeters: number | undefined;
+
+    if (fs.existsSync(cacheFile)) {
+      const stat = fs.statSync(cacheFile);
+      const buf = fs.readFileSync(cacheFile);
+      if (buf.length >= 64) {
+        const dims = readPngDimensions(buf);
+        width = dims.width;
+        height = dims.height;
+        base64 = buf.toString('base64');
+        mtimeMs = stat.mtimeMs;
+      }
+    }
+
+    if (fs.existsSync(metaFile)) {
+      const stat = fs.statSync(metaFile);
+      const parsed = JSON.parse(fs.readFileSync(metaFile, 'utf8')) as CachedThumbMeta;
+      if (typeof parsed.weightGrams === 'number' && Number.isFinite(parsed.weightGrams)) {
+        weightGrams = parsed.weightGrams;
+      }
+      if (typeof parsed.lengthMeters === 'number' && Number.isFinite(parsed.lengthMeters)) {
+        lengthMeters = parsed.lengthMeters;
+      }
+      if (!mtimeMs) {
+        mtimeMs = typeof parsed.mtimeMs === 'number' ? parsed.mtimeMs : stat.mtimeMs;
+      }
+    }
+
+    if (!base64 && weightGrams === undefined && lengthMeters === undefined) {
       return null;
     }
-    const stat = fs.statSync(cacheFile);
-    const buf = fs.readFileSync(cacheFile);
-    if (buf.length < 64) {
-      return null;
-    }
-    const { width, height } = readPngDimensions(buf);
+
     return {
       width,
       height,
-      base64: buf.toString('base64'),
-      mtimeMs: stat.mtimeMs,
+      base64,
+      mtimeMs,
+      weightGrams,
+      lengthMeters,
       source: 'cache',
     };
   } catch {
@@ -688,6 +751,80 @@ function readGcodeHeaderChunk(filePath: string, maxBytes = 327680): string {
   }
 }
 
+function readGcodeTailChunk(filePath: string, maxBytes = 32768): string {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const stat = fs.fstatSync(fd);
+    const start = Math.max(0, stat.size - maxBytes);
+    const len = stat.size - start;
+    if (len <= 0) {
+      return '';
+    }
+    const buf = Buffer.alloc(len);
+    const bytesRead = fs.readSync(fd, buf, 0, len, start);
+    return buf.toString('utf8', 0, bytesRead);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function sumCsvNumbers(raw: string): number | undefined {
+  const nums = raw
+    .split(',')
+    .map((s) => Number.parseFloat(s.trim()))
+    .filter((n) => Number.isFinite(n) && n >= 0);
+  if (nums.length === 0) {
+    return undefined;
+  }
+  const total = nums.reduce((acc, v) => acc + v, 0);
+  return total > 0 ? total : undefined;
+}
+
+function extractFilamentStats(header: string, tail: string): { weightGrams?: number; lengthMeters?: number } {
+  const combined = `${header}\n${tail}`;
+  let weightGrams: number | undefined;
+  let lengthMeters: number | undefined;
+
+  const totalWeightMatch = combined.match(/;\s*total filament (?:used|weight)\s*\[g\]\s*[=:]\s*([0-9.,\s]+)/i);
+  if (totalWeightMatch) {
+    weightGrams = sumCsvNumbers(totalWeightMatch[1]);
+  }
+  if (weightGrams === undefined) {
+    const weightMatch = combined.match(/;\s*filament used\s*\[g\]\s*[=:]\s*([0-9.,\s]+)/i);
+    if (weightMatch) {
+      weightGrams = sumCsvNumbers(weightMatch[1]);
+    }
+  }
+
+  const totalLenMmMatch = combined.match(/;\s*total filament (?:used|length)\s*\[mm\]\s*[=:]\s*([0-9.,\s]+)/i);
+  if (totalLenMmMatch) {
+    const mm = sumCsvNumbers(totalLenMmMatch[1]);
+    if (mm !== undefined) {
+      lengthMeters = mm / 1000;
+    }
+  }
+  if (lengthMeters === undefined) {
+    const lenMmMatch = combined.match(/;\s*filament used\s*\[mm\]\s*[=:]\s*([0-9.,\s]+)/i);
+    if (lenMmMatch) {
+      const mm = sumCsvNumbers(lenMmMatch[1]);
+      if (mm !== undefined) {
+        lengthMeters = mm / 1000;
+      }
+    }
+  }
+  if (lengthMeters === undefined) {
+    const lenMMatch = combined.match(/;\s*(?:total\s+)?filament (?:used|length)\s*\[m\]\s*[=:]\s*([0-9.,\s]+)/i);
+    if (lenMMatch) {
+      lengthMeters = sumCsvNumbers(lenMMatch[1]);
+    }
+  }
+
+  return {
+    weightGrams: weightGrams !== undefined ? Math.round(weightGrams * 100) / 100 : undefined,
+    lengthMeters: lengthMeters !== undefined ? Math.round(lengthMeters * 100) / 100 : undefined,
+  };
+}
+
 function extractLargestPngThumbnail(header: string, mtimeMs: number): ExtractedThumb | null {
   const regex = /;\s*thumbnail begin\s+(\d+)x(\d+)\s+\d+\r?\n([\s\S]*?);\s*thumbnail end/gi;
   let best: ExtractedThumb | null = null;
@@ -754,18 +891,13 @@ function findOrcaHdThumbnail(jobName: string, totalLayers: number): ExtractedThu
 
   const jobLower = jobName.toLowerCase();
   let bestScore = 0;
-  let bestThumb: ExtractedThumb | null = null;
+  let bestCandidate: { cand: HdThumbCandidate; header: string; thumb: ExtractedThumb | null } | null = null;
 
   for (const cand of candidates) {
     let header = '';
     try {
       header = readGcodeHeaderChunk(cand.filePath);
     } catch {
-      continue;
-    }
-
-    const thumb = extractLargestPngThumbnail(header, cand.mtimeMs);
-    if (!thumb || (thumb.width <= 110 && thumb.height <= 110)) {
       continue;
     }
 
@@ -786,12 +918,38 @@ function findOrcaHdThumbnail(jobName: string, totalLayers: number): ExtractedThu
       score += 3;
     }
 
-    if (score > bestScore) {
-      bestScore = score;
-      bestThumb = thumb;
+    if (score < 3 || score <= bestScore) {
+      continue;
     }
+
+    const rawThumb = extractLargestPngThumbnail(header, cand.mtimeMs);
+    const hdThumb = rawThumb && (rawThumb.width > 110 || rawThumb.height > 110) ? rawThumb : null;
+    bestScore = score;
+    bestCandidate = { cand, header, thumb: hdThumb };
   }
 
-  // Require at least one strong signal (time match, layer match, or model name match)
-  return bestScore >= 3 ? bestThumb : null;
+  if (!bestCandidate) {
+    return null;
+  }
+
+  let tail = '';
+  try {
+    tail = readGcodeTailChunk(bestCandidate.cand.filePath);
+  } catch {
+    // Non-fatal tail read error
+  }
+  const { weightGrams, lengthMeters } = extractFilamentStats(bestCandidate.header, tail);
+
+  if (!bestCandidate.thumb && weightGrams === undefined && lengthMeters === undefined) {
+    return null;
+  }
+
+  return {
+    width: bestCandidate.thumb?.width ?? 0,
+    height: bestCandidate.thumb?.height ?? 0,
+    base64: bestCandidate.thumb?.base64 ?? '',
+    mtimeMs: bestCandidate.cand.mtimeMs,
+    weightGrams,
+    lengthMeters,
+  };
 }

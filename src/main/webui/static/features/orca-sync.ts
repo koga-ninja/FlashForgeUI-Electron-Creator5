@@ -47,18 +47,22 @@ let currentStatus: OrcaSyncStatusResponse | null = null;
 let cameraExpanded = false;
 let cameraBackdrop: HTMLDivElement | null = null;
 
-// HD Thumbnail cache keyed by jobName
+// HD Thumbnail & job stats cache keyed by jobName
 interface HdThumbResponse {
   success: boolean;
   dataUrl?: string;
   width?: number;
   height?: number;
+  estimatedWeight?: number;
+  estimatedLength?: number;
 }
 let activeJobName = '';
 let activeTotalLayers = 0;
 let lastPrinterState = '';
 let hdThumbJob = '';
 let hdThumbDataUrl: string | null = null;
+let hdThumbWeightGrams: number | null = null;
+let hdThumbLengthMeters: number | null = null;
 let hdThumbInFlight = false;
 let hdThumbLastFetchMs = 0;
 let hdThumbMissCount = 0;
@@ -528,22 +532,47 @@ async function applyOrcaSync(relaunchOrca: boolean): Promise<void> {
 }
 
 function applyHdThumbnailToDom(): void {
-  if (!hdThumbDataUrl || !activeJobName || hdThumbJob !== activeJobName) {
+  if (!activeJobName || hdThumbJob !== activeJobName) {
     return;
   }
-  const previewContainer = document.querySelector<HTMLElement>('[data-component-id="model-preview"] .panel-content');
-  if (!previewContainer) {
-    return;
+
+  if (hdThumbDataUrl) {
+    const previewContainer = document.querySelector<HTMLElement>('[data-component-id="model-preview"] .panel-content');
+    const img = previewContainer?.querySelector<HTMLImageElement>('img');
+    if (img && (img.dataset.orcaHd !== activeJobName || img.src !== hdThumbDataUrl)) {
+      img.src = hdThumbDataUrl;
+      img.dataset.orcaHd = activeJobName;
+      img.style.objectFit = 'contain';
+    }
   }
-  const img = previewContainer.querySelector<HTMLImageElement>('img');
-  if (!img) {
-    return;
+
+  if (hdThumbWeightGrams !== null) {
+    const weightEl = document.getElementById('job-weight');
+    if (weightEl) {
+      const current = (weightEl.textContent || '').trim();
+      const formatted = hdThumbWeightGrams < 100 ? `${hdThumbWeightGrams.toFixed(1)}g` : `${Math.round(hdThumbWeightGrams)}g`;
+      if ((current === '--' || current === '' || weightEl.dataset.orcaFilled === activeJobName) && current !== formatted) {
+        weightEl.textContent = formatted;
+        weightEl.dataset.orcaFilled = activeJobName;
+      }
+    }
   }
-  if (img.dataset.orcaHd !== activeJobName || img.src !== hdThumbDataUrl) {
-    img.src = hdThumbDataUrl;
-    img.dataset.orcaHd = activeJobName;
-    img.style.objectFit = 'contain';
+
+  if (hdThumbLengthMeters !== null) {
+    const lengthEl = document.getElementById('job-length');
+    if (lengthEl) {
+      const current = (lengthEl.textContent || '').trim();
+      const formatted = `${hdThumbLengthMeters.toFixed(1)}m`;
+      if ((current === '--' || current === '' || lengthEl.dataset.orcaFilled === activeJobName) && current !== formatted) {
+        lengthEl.textContent = formatted;
+        lengthEl.dataset.orcaFilled = activeJobName;
+      }
+    }
   }
+}
+
+function hasCachedOrcaMeta(): boolean {
+  return Boolean(hdThumbDataUrl) || hdThumbWeightGrams !== null || hdThumbLengthMeters !== null;
 }
 
 async function ensureHdThumbnail(jobName: string, totalLayers: number, forceRefresh = false): Promise<void> {
@@ -560,11 +589,13 @@ async function ensureHdThumbnail(jobName: string, totalLayers: number, forceRefr
   if (jobChanged || forceRefresh) {
     hdThumbJob = '';
     hdThumbDataUrl = null;
+    hdThumbWeightGrams = null;
+    hdThumbLengthMeters = null;
     hdThumbMissCount = 0;
     hdThumbLastFetchMs = 0;
   }
 
-  if (hdThumbJob === jobName && hdThumbDataUrl) {
+  if (hdThumbJob === jobName && hasCachedOrcaMeta()) {
     applyHdThumbnailToDom();
     return;
   }
@@ -574,7 +605,7 @@ async function ensureHdThumbnail(jobName: string, totalLayers: number, forceRefr
 
   // On miss, allow up to 5 retries with a 5s cooldown in case Orca was still flushing or print just started
   const now = Date.now();
-  if (hdThumbJob === jobName && !hdThumbDataUrl) {
+  if (hdThumbJob === jobName && !hasCachedOrcaMeta()) {
     if (hdThumbMissCount >= 5 || now - hdThumbLastFetchMs < 5000) {
       return;
     }
@@ -593,17 +624,23 @@ async function ensureHdThumbnail(jobName: string, totalLayers: number, forceRefr
     }
     const res = await apiRequest<HdThumbResponse>(`/api/orca-sync/hd-thumbnail?${params.toString()}`);
     hdThumbJob = jobName;
-    if (res.success && res.dataUrl) {
-      hdThumbDataUrl = res.dataUrl;
+    if (res.success && (res.dataUrl || typeof res.estimatedWeight === 'number' || typeof res.estimatedLength === 'number')) {
+      hdThumbDataUrl = res.dataUrl ?? null;
+      hdThumbWeightGrams = typeof res.estimatedWeight === 'number' ? res.estimatedWeight : null;
+      hdThumbLengthMeters = typeof res.estimatedLength === 'number' ? res.estimatedLength : null;
       hdThumbMissCount = 0;
       applyHdThumbnailToDom();
     } else {
       hdThumbDataUrl = null;
+      hdThumbWeightGrams = null;
+      hdThumbLengthMeters = null;
       hdThumbMissCount += 1;
     }
   } catch {
     hdThumbJob = jobName;
     hdThumbDataUrl = null;
+    hdThumbWeightGrams = null;
+    hdThumbLengthMeters = null;
     hdThumbMissCount += 1;
   } finally {
     hdThumbInFlight = false;
@@ -639,10 +676,10 @@ export function setupOrcaSyncHandlers(): void {
     }
   });
 
-  // Re-attach Camera Expand button and keep HD preview applied whenever panels re-render
+  // Re-attach Camera Expand button and keep HD preview + Job Details weight/length applied whenever panels re-render
   const observer = new MutationObserver(() => {
     attachCameraExpandButton();
-    if (activeJobName && hdThumbJob === activeJobName && hdThumbDataUrl) {
+    if (activeJobName && hdThumbJob === activeJobName && hasCachedOrcaMeta()) {
       applyHdThumbnailToDom();
     } else if (!activeJobName) {
       const currentJobEl = document.getElementById('current-job');
