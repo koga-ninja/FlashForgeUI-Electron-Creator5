@@ -56,9 +56,12 @@ interface HdThumbResponse {
 }
 let activeJobName = '';
 let activeTotalLayers = 0;
+let lastPrinterState = '';
 let hdThumbJob = '';
 let hdThumbDataUrl: string | null = null;
 let hdThumbInFlight = false;
+let hdThumbLastFetchMs = 0;
+let hdThumbMissCount = 0;
 
 function injectStyles(): void {
   if (document.getElementById('orca-sync-styles')) {
@@ -543,16 +546,25 @@ function applyHdThumbnailToDom(): void {
   }
 }
 
-async function ensureHdThumbnail(jobName: string, totalLayers: number): Promise<void> {
+async function ensureHdThumbnail(jobName: string, totalLayers: number, forceRefresh = false): Promise<void> {
   if (!jobName) {
     activeJobName = '';
     activeTotalLayers = 0;
     return;
   }
+
+  const jobChanged = jobName !== activeJobName;
   activeJobName = jobName;
   activeTotalLayers = totalLayers;
 
-  if (hdThumbJob === jobName) {
+  if (jobChanged || forceRefresh) {
+    hdThumbJob = '';
+    hdThumbDataUrl = null;
+    hdThumbMissCount = 0;
+    hdThumbLastFetchMs = 0;
+  }
+
+  if (hdThumbJob === jobName && hdThumbDataUrl) {
     applyHdThumbnailToDom();
     return;
   }
@@ -560,7 +572,16 @@ async function ensureHdThumbnail(jobName: string, totalLayers: number): Promise<
     return;
   }
 
+  // On miss, allow up to 5 retries with a 5s cooldown in case Orca was still flushing or print just started
+  const now = Date.now();
+  if (hdThumbJob === jobName && !hdThumbDataUrl) {
+    if (hdThumbMissCount >= 5 || now - hdThumbLastFetchMs < 5000) {
+      return;
+    }
+  }
+
   hdThumbInFlight = true;
+  hdThumbLastFetchMs = now;
   try {
     const contextId = getCurrentContextId();
     const params = new URLSearchParams({ jobName });
@@ -572,11 +593,18 @@ async function ensureHdThumbnail(jobName: string, totalLayers: number): Promise<
     }
     const res = await apiRequest<HdThumbResponse>(`/api/orca-sync/hd-thumbnail?${params.toString()}`);
     hdThumbJob = jobName;
-    hdThumbDataUrl = res.success && res.dataUrl ? res.dataUrl : null;
-    applyHdThumbnailToDom();
+    if (res.success && res.dataUrl) {
+      hdThumbDataUrl = res.dataUrl;
+      hdThumbMissCount = 0;
+      applyHdThumbnailToDom();
+    } else {
+      hdThumbDataUrl = null;
+      hdThumbMissCount += 1;
+    }
   } catch {
     hdThumbJob = jobName;
     hdThumbDataUrl = null;
+    hdThumbMissCount += 1;
   } finally {
     hdThumbInFlight = false;
   }
@@ -594,8 +622,17 @@ export function setupOrcaSyncHandlers(): void {
   onStatusUpdate((status) => {
     const job = (status.jobName || '').trim();
     const layers = typeof status.totalLayers === 'number' ? status.totalLayers : 0;
+    const stateStr = (status.printerState || '').toLowerCase();
+    const startedNewPrint =
+      (stateStr === 'printing' || stateStr === 'preparing') &&
+      lastPrinterState !== '' &&
+      lastPrinterState !== 'printing' &&
+      lastPrinterState !== 'preparing' &&
+      lastPrinterState !== 'paused';
+    lastPrinterState = stateStr;
+
     if (job) {
-      void ensureHdThumbnail(job, layers);
+      void ensureHdThumbnail(job, layers, startedNewPrint);
     } else {
       activeJobName = '';
       activeTotalLayers = 0;

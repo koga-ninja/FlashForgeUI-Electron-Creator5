@@ -485,7 +485,7 @@ export function registerOrcaSyncRoutes(router: Router, deps: RouteDependencies):
         return res.json({ success: false, error: 'No active job' });
       }
 
-      const match = findOrcaHdThumbnail(jobName, Number.isFinite(totalLayers) ? totalLayers : 0);
+      const match = resolveAndCacheHdThumbnail(jobName, Number.isFinite(totalLayers) ? totalLayers : 0);
       if (!match) {
         return res.json({ success: false, error: 'No matching OrcaSlicer HD thumbnail found' });
       }
@@ -495,6 +495,7 @@ export function registerOrcaSyncRoutes(router: Router, deps: RouteDependencies):
         jobName,
         width: match.width,
         height: match.height,
+        source: match.source,
         dataUrl: `data:image/png;base64,${match.base64}`,
       });
     } catch (error) {
@@ -502,6 +503,8 @@ export function registerOrcaSyncRoutes(router: Router, deps: RouteDependencies):
       return sendErrorResponse(res, 500, appError.message);
     }
   });
+
+  startHdThumbnailBackgroundCapture(deps);
 }
 
 interface HdThumbCandidate {
@@ -514,6 +517,115 @@ interface ExtractedThumb {
   width: number;
   height: number;
   base64: string;
+  mtimeMs: number;
+  source?: 'live' | 'cache';
+}
+
+let hdCaptureTimerStarted = false;
+
+function getHdThumbCacheDir(): string {
+  return path.join(app.getPath('userData'), 'hd-thumbnails');
+}
+
+function getHdThumbCacheFile(jobName: string): string {
+  const safe = jobName.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 120);
+  const hash = crypto.createHash('md5').update(jobName, 'utf8').digest('hex').slice(0, 8);
+  return path.join(getHdThumbCacheDir(), `${safe}_${hash}.png`);
+}
+
+function readPngDimensions(buf: Buffer): { width: number; height: number } {
+  if (buf.length >= 24 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return {
+      width: buf.readUInt32BE(16),
+      height: buf.readUInt32BE(20),
+    };
+  }
+  return { width: 0, height: 0 };
+}
+
+function saveHdThumbToCache(jobName: string, thumb: ExtractedThumb): void {
+  try {
+    const cacheFile = getHdThumbCacheFile(jobName);
+    fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+    const buf = Buffer.from(thumb.base64, 'base64');
+    fs.writeFileSync(cacheFile, buf);
+    const mtime = new Date(thumb.mtimeMs);
+    fs.utimesSync(cacheFile, mtime, mtime);
+  } catch {
+    // Non-fatal cache write error
+  }
+}
+
+function loadHdThumbFromCache(jobName: string): ExtractedThumb | null {
+  try {
+    const cacheFile = getHdThumbCacheFile(jobName);
+    if (!fs.existsSync(cacheFile)) {
+      return null;
+    }
+    const stat = fs.statSync(cacheFile);
+    const buf = fs.readFileSync(cacheFile);
+    if (buf.length < 64) {
+      return null;
+    }
+    const { width, height } = readPngDimensions(buf);
+    return {
+      width,
+      height,
+      base64: buf.toString('base64'),
+      mtimeMs: stat.mtimeMs,
+      source: 'cache',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function resolveAndCacheHdThumbnail(jobName: string, totalLayers: number): ExtractedThumb | null {
+  const live = findOrcaHdThumbnail(jobName, totalLayers);
+  const cached = loadHdThumbFromCache(jobName);
+
+  // Prefer live OrcaSlicer temp thumbnail whenever available and at least as new as cache
+  // (so re-slicing the exact same filename in a new color immediately refreshes the cache)
+  if (live) {
+    if (!cached || live.mtimeMs >= cached.mtimeMs) {
+      saveHdThumbToCache(jobName, live);
+      return { ...live, source: 'live' };
+    }
+  }
+
+  return cached ?? (live ? { ...live, source: 'live' } : null);
+}
+
+function startHdThumbnailBackgroundCapture(deps: RouteDependencies): void {
+  if (hdCaptureTimerStarted) {
+    return;
+  }
+  hdCaptureTimerStarted = true;
+
+  const timer = setInterval(() => {
+    void (async () => {
+      try {
+        const activeId = deps.contextManager.getActiveContextId();
+        if (!activeId) {
+          return;
+        }
+        const statusRes = await deps.backendManager.getPrinterStatus(activeId);
+        const status = statusRes.status as {
+          printerState?: string;
+          currentJob?: string;
+          totalLayers?: number;
+        } | undefined;
+        const job = status?.currentJob?.trim();
+        const state = (status?.printerState || '').toLowerCase();
+        if (job && (state === 'printing' || state === 'preparing' || state === 'paused' || state === 'busy')) {
+          resolveAndCacheHdThumbnail(job, typeof status?.totalLayers === 'number' ? status.totalLayers : 0);
+        }
+      } catch {
+        // Silent background capture
+      }
+    })();
+  }, 10000);
+  timer.unref();
 }
 
 function collectRecentOrcaTempGcodes(maxFiles = 12): HdThumbCandidate[] {
@@ -576,7 +688,7 @@ function readGcodeHeaderChunk(filePath: string, maxBytes = 327680): string {
   }
 }
 
-function extractLargestPngThumbnail(header: string): ExtractedThumb | null {
+function extractLargestPngThumbnail(header: string, mtimeMs: number): ExtractedThumb | null {
   const regex = /;\s*thumbnail begin\s+(\d+)x(\d+)\s+\d+\r?\n([\s\S]*?);\s*thumbnail end/gi;
   let best: ExtractedThumb | null = null;
   let match: RegExpExecArray | null = regex.exec(header);
@@ -591,7 +703,7 @@ function extractLargestPngThumbnail(header: string): ExtractedThumb | null {
 
     if (width > 0 && height > 0 && rawBody.length > 64) {
       if (!best || width * height > best.width * best.height) {
-        best = { width, height, base64: rawBody };
+        best = { width, height, base64: rawBody, mtimeMs };
       }
     }
     match = regex.exec(header);
@@ -652,7 +764,7 @@ function findOrcaHdThumbnail(jobName: string, totalLayers: number): ExtractedThu
       continue;
     }
 
-    const thumb = extractLargestPngThumbnail(header);
+    const thumb = extractLargestPngThumbnail(header, cand.mtimeMs);
     if (!thumb || (thumb.width <= 110 && thumb.height <= 110)) {
       continue;
     }
