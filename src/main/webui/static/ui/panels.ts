@@ -401,6 +401,13 @@ export function updateModelPreview(thumbnailData?: string | null): void {
   }
 
   if (thumbnailData) {
+    // Avoid wiping & recreating the image on every 2s status tick if HD preview is already displayed for this job
+    const existingImg = previewContainer.querySelector<HTMLImageElement>('img');
+    const currentJob = state.printerStatus?.jobName?.trim() || '';
+    if (existingImg && currentJob && existingImg.dataset.orcaHd === currentJob) {
+      return;
+    }
+
     previewContainer.innerHTML = '';
 
     const img = document.createElement('img');

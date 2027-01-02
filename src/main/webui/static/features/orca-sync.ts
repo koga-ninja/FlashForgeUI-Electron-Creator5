@@ -437,6 +437,7 @@ function injectStyles(): void {
       width: auto !important;
       height: auto !important;
       object-fit: contain;
+      transform: scale(1.35);
     }
     .model-info-stats {
       flex-shrink: 0;
