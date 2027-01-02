@@ -8,7 +8,7 @@
 
 import type { WebUISettings } from '../app.js';
 import { $ } from '../shared/dom.js';
-import { initializeLucideIcons } from '../shared/icons.js';
+import { hydrateLucideIcons } from '../shared/icons.js';
 
 export interface HeaderEventDependencies {
   getCurrentSettings: () => WebUISettings;
@@ -54,5 +54,5 @@ export function updateEditModeToggle(editMode: boolean): void {
   if (text) {
     text.textContent = editMode ? 'Exit Edit Mode' : 'Enter Edit Mode';
   }
-  initializeLucideIcons();
+  hydrateLucideIcons(['lock', 'unlock'], toggleButton);
 }

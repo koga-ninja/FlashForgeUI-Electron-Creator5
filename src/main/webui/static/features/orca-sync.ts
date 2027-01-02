@@ -13,7 +13,7 @@
 
 import { apiRequest, onStatusUpdate } from '../core/Transport.js';
 import { showToast } from '../shared/dom.js';
-import { initializeLucideIcons } from '../shared/icons.js';
+import { hydrateLucideIcons } from '../shared/icons.js';
 import { getCurrentContextId } from './context-switching.js';
 import { sendPrinterCommand } from './job-control.js';
 
@@ -405,11 +405,13 @@ function injectStyles(): void {
     .model-info-content {
       display: flex !important;
       flex-direction: column !important;
-      gap: 8px !important;
+      gap: 6px !important;
+      min-height: 0 !important;
       overflow: hidden !important;
     }
     .model-info-name {
-      font-size: 0.84rem;
+      flex-shrink: 0;
+      font-size: 0.82rem;
       font-weight: 600;
       white-space: nowrap;
       overflow: hidden;
@@ -422,8 +424,8 @@ function injectStyles(): void {
       text-align: left !important;
     }
     .model-info-image {
-      flex: 1;
-      min-height: 80px;
+      flex: 1 1 0;
+      min-height: 0;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -432,13 +434,16 @@ function injectStyles(): void {
     .model-info-image img {
       max-width: 100%;
       max-height: 100%;
+      width: auto !important;
+      height: auto !important;
       object-fit: contain;
     }
     .model-info-stats {
+      flex-shrink: 0;
       display: grid;
       grid-template-columns: repeat(3, 1fr);
       gap: 6px;
-      padding-top: 6px;
+      padding-top: 5px;
       border-top: 1px solid rgba(255, 255, 255, 0.08);
     }
     .model-stat-item {
@@ -607,7 +612,7 @@ function setCameraExpanded(expanded: boolean): void {
       ? '<i data-lucide="minimize-2" aria-hidden="true"></i><span>Close</span>'
       : '<i data-lucide="maximize-2" aria-hidden="true"></i><span>Expand</span>';
     btn.title = expanded ? 'Exit fullscreen camera (Esc)' : 'Expand camera view (or double-click video)';
-    initializeLucideIcons();
+    hydrateLucideIcons(['minimize-2', 'maximize-2'], btn);
   }
 }
 
@@ -679,7 +684,7 @@ export function attachCameraExpandButton(): void {
     actions.appendChild(pipBtn);
     actions.appendChild(expandBtn);
     header.appendChild(actions);
-    initializeLucideIcons();
+    hydrateLucideIcons(['picture-in-picture-2', 'maximize-2'], actions);
   }
 
   const container = document.getElementById('camera-container');
@@ -710,7 +715,7 @@ function injectButtonAndModal(): void {
       btn.addEventListener('click', () => {
         void openOrcaSyncModal();
       });
-      initializeLucideIcons();
+      hydrateLucideIcons(['refresh-cw'], btn);
     }
   }
 
@@ -1099,11 +1104,19 @@ function applyHdThumbnailToDom(): void {
   const plateEl = document.getElementById('c5-plate-type');
   if (plateEl) {
     if (hdThumbPlateType) {
-      plateEl.textContent = hdThumbPlateType;
-      plateEl.classList.remove('hidden');
+      if (plateEl.textContent !== hdThumbPlateType) {
+        plateEl.textContent = hdThumbPlateType;
+      }
+      if (plateEl.classList.contains('hidden')) {
+        plateEl.classList.remove('hidden');
+      }
     } else {
-      plateEl.textContent = '';
-      plateEl.classList.add('hidden');
+      if (plateEl.textContent !== '') {
+        plateEl.textContent = '';
+      }
+      if (!plateEl.classList.contains('hidden')) {
+        plateEl.classList.add('hidden');
+      }
     }
   }
 }
@@ -1153,10 +1166,11 @@ async function ensureHdThumbnail(jobName: string, totalLayers: number, forceRefr
     return;
   }
 
-  // On miss, allow up to 5 retries with a 5s cooldown in case Orca was still flushing or print just started
+  // On miss, retry every 5s for the first 5 attempts, then back off to every 15s while print stays active
   const now = Date.now();
   if (hdThumbJob === jobName && !hasCachedOrcaMeta()) {
-    if (hdThumbMissCount >= 5 || now - hdThumbLastFetchMs < 5000) {
+    const cooldownMs = hdThumbMissCount >= 5 ? 15000 : 5000;
+    if (now - hdThumbLastFetchMs < cooldownMs) {
       return;
     }
   }
@@ -1357,18 +1371,27 @@ export function setupOrcaSyncHandlers(): void {
     }
   });
 
-  // Re-attach Camera Expand button and keep HD preview + Job Details weight/length applied whenever panels re-render
+  // Re-attach Camera Expand/PiP buttons and keep HD preview + Model Info stats applied on panel re-renders.
+  // Throttled via rAF so DOM updates can never spin a synchronous microtask MutationObserver loop.
+  let observerRafPending = false;
   const observer = new MutationObserver(() => {
-    attachCameraExpandButton();
-    if (activeJobName && hdThumbJob === activeJobName && hasCachedOrcaMeta()) {
-      applyHdThumbnailToDom();
-    } else if (!activeJobName) {
-      const currentJobEl = document.getElementById('current-job');
-      const domJob = currentJobEl?.textContent?.trim() || '';
-      if (domJob && domJob !== 'No active job' && domJob !== '--') {
-        void ensureHdThumbnail(domJob, activeTotalLayers);
-      }
+    if (observerRafPending) {
+      return;
     }
+    observerRafPending = true;
+    window.requestAnimationFrame(() => {
+      observerRafPending = false;
+      attachCameraExpandButton();
+      if (activeJobName && hdThumbJob === activeJobName && hasCachedOrcaMeta()) {
+        applyHdThumbnailToDom();
+      } else if (!activeJobName) {
+        const currentJobEl = document.getElementById('current-job');
+        const domJob = currentJobEl?.textContent?.trim() || '';
+        if (domJob && domJob !== 'No active job' && domJob !== '--') {
+          void ensureHdThumbnail(domJob, activeTotalLayers);
+        }
+      }
+    });
   });
   observer.observe(document.body, { childList: true, subtree: true });
 

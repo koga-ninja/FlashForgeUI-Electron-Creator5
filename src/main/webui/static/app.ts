@@ -445,8 +445,21 @@ export interface SpoolSelectResponse extends ApiResponse {
 // UI UPDATES
 // ============================================================================
 
+let wasEverConnected = false;
+
 onConnectionChange((connected) => {
   updateConnectionStatus(connected);
+  if (connected) {
+    const needsCameraRecovery = !document.querySelector('video-rtc');
+    if (wasEverConnected || needsCameraRecovery) {
+      void (async () => {
+        await loadPrinterFeatures();
+        initializeCamera();
+        void refreshMaterialStationCard();
+      })();
+    }
+    wasEverConnected = true;
+  }
 });
 
 onStatusUpdate((status) => {
