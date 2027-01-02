@@ -674,12 +674,16 @@ function injectButtonAndModal(): void {
         <div class="modal-body">
           <div id="orca-sync-meta" class="orca-sync-meta">Loading live material station slots...</div>
           <div id="orca-sync-warning" class="orca-sync-warning hidden">
-            OrcaSlicer is currently open. Use <strong>Sync &amp; Relaunch Orca</strong> so your synced slots are loaded immediately (saving any open project first).
+            OrcaSlicer is currently open. <strong>Sync &amp; Relaunch Orca</strong> will quick-restart it and auto-restore your open project &amp; unsaved tweaks without overwriting presets.
           </div>
           <div id="orca-sync-slots" class="orca-sync-slots"></div>
           <label class="orca-sync-checkbox">
             <input type="checkbox" id="orca-sync-save-mapping" checked />
             <span>Remember material &rarr; preset mapping for future syncs</span>
+          </label>
+          <label id="orca-sync-preserve-wrap" class="orca-sync-checkbox hidden" style="margin-top: 8px;">
+            <input type="checkbox" id="orca-sync-preserve-project" checked />
+            <span>Preserve open project &amp; auto-restore (skips Save/Discard preset prompt)</span>
           </label>
         </div>
         <div class="modal-footer">
@@ -757,6 +761,10 @@ async function loadOrcaSyncStatus(): Promise<void> {
     if (warnEl) {
       warnEl.classList.toggle('hidden', !res.orcaRunning);
     }
+    const preserveWrap = document.getElementById('orca-sync-preserve-wrap');
+    if (preserveWrap) {
+      preserveWrap.classList.toggle('hidden', !res.orcaRunning);
+    }
 
     for (const slot of res.slots) {
       const row = document.createElement('div');
@@ -822,6 +830,8 @@ async function applyOrcaSync(relaunchOrca: boolean): Promise<void> {
   }));
 
   const saveMapping = (document.getElementById('orca-sync-save-mapping') as HTMLInputElement | null)?.checked ?? true;
+  const preserveProject =
+    (document.getElementById('orca-sync-preserve-project') as HTMLInputElement | null)?.checked ?? true;
   setButtonsDisabled(true);
 
   try {
@@ -834,6 +844,7 @@ async function applyOrcaSync(relaunchOrca: boolean): Promise<void> {
         slots: slotsPayload,
         saveMapping,
         relaunchOrca,
+        preserveProject,
         machineName: currentStatus.machineName,
       }),
     });

@@ -9,7 +9,7 @@
 
 import { execFile, spawn } from 'child_process';
 import * as crypto from 'crypto';
-import { app, BrowserWindow, screen } from 'electron';
+import { app, BrowserWindow, screen, shell } from 'electron';
 import type { Response, Router } from 'express';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -56,6 +56,7 @@ interface OrcaPresetEntry {
 interface OrcaConfData {
   app?: {
     preset_folder?: string;
+    last_backup_path?: string;
   };
   presets?: {
     machine?: string;
@@ -266,7 +267,28 @@ async function isOrcaSlicerRunning(): Promise<boolean> {
   }
 }
 
-async function closeOrcaSlicerGracefully(): Promise<boolean> {
+async function getRunningOrcaExePath(): Promise<string | null> {
+  if (process.platform !== 'win32') {
+    return null;
+  }
+  try {
+    const { stdout } = await execFileAsync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-Command',
+        "(Get-Process -Name 'orca-slicer' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path)",
+      ],
+      { timeout: 5000 }
+    );
+    const p = stdout.trim();
+    return p && fs.existsSync(p) ? p : null;
+  } catch {
+    return null;
+  }
+}
+
+async function closeOrcaSlicerGracefully(maxWaitMs = 25000): Promise<boolean> {
   if (process.platform !== 'win32') {
     return true;
   }
@@ -274,37 +296,253 @@ async function closeOrcaSlicerGracefully(): Promise<boolean> {
     return true;
   }
   try {
-    const psScript = [
-      "$procs = Get-Process -Name 'orca-slicer' -ErrorAction SilentlyContinue",
-      'foreach ($p in $procs) { try { [void]$p.CloseMainWindow() } catch {} }',
-      'for ($i = 0; $i -lt 30; $i++) {',
-      '  Start-Sleep -Milliseconds 250',
-      "  if (-not (Get-Process -Name 'orca-slicer' -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 400; exit 0 }",
-      '}',
-      'exit 1',
-    ].join('; ');
-    await execFileAsync('powershell.exe', ['-NoProfile', '-Command', psScript], { timeout: 12000 });
+    await execFileAsync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-Command',
+        "Get-Process -Name 'orca-slicer' -ErrorAction SilentlyContinue | ForEach-Object { try { [void]$_.CloseMainWindow() } catch {} }",
+      ],
+      { timeout: 8000 }
+    );
+  } catch {
+    // Continue polling even if CloseMainWindow command returned non-zero
+  }
+
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    if (!(await isOrcaSlicerRunning())) {
+      // Give OrcaSlicer a brief moment to finish flushing OrcaSlicer.conf before we edit it
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      return true;
+    }
+  }
+  return false;
+}
+
+async function forceCloseOrcaSlicer(maxWaitMs = 8000): Promise<boolean> {
+  if (process.platform !== 'win32') {
+    return true;
+  }
+  if (!(await isOrcaSlicerRunning())) {
+    return true;
+  }
+  try {
+    await execFileAsync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-Command',
+        "Get-Process -Name 'orca-slicer' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue",
+      ],
+      { timeout: 6000 }
+    );
+  } catch {
+    // Continue polling
+  }
+
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    if (!(await isOrcaSlicerRunning())) {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      return true;
+    }
+  }
+  return false;
+}
+
+function patchActiveOrcaRecoveryConfig(
+  conf: OrcaConfData,
+  normalizedSlots: OrcaSlotSelection[]
+): boolean {
+  const backupPathRaw = conf.app?.last_backup_path;
+  if (!backupPathRaw || typeof backupPathRaw !== 'string') {
+    return false;
+  }
+  const backupDir = path.normalize(backupPathRaw);
+  if (!fs.existsSync(backupDir) || !fs.existsSync(path.join(backupDir, 'lock.txt'))) {
+    return false;
+  }
+
+  let newestConfig: { fullPath: string; mtimeMs: number } | null = null;
+  try {
+    for (const entry of fs.readdirSync(backupDir)) {
+      if (!/^_temp_\d+\.config$/i.test(entry)) {
+        continue;
+      }
+      const fullPath = path.join(backupDir, entry);
+      const stat = fs.statSync(fullPath);
+      if (!newestConfig || stat.mtimeMs > newestConfig.mtimeMs) {
+        newestConfig = { fullPath, mtimeMs: stat.mtimeMs };
+      }
+    }
+  } catch {
+    return false;
+  }
+
+  if (!newestConfig) {
+    return false;
+  }
+
+  try {
+    const raw = fs.readFileSync(newestConfig.fullPath, 'utf8');
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const existingIds = Array.isArray(parsed.filament_settings_id)
+      ? (parsed.filament_settings_id as string[])
+      : null;
+    if (!existingIds || existingIds.length === 0) {
+      return false;
+    }
+
+    // Preserve exact array length so we never mismatch Orca's per-filament parameter arrays
+    const count = Math.min(existingIds.length, normalizedSlots.length);
+    const updateStringArray = (key: string, values: string[]): void => {
+      if (Array.isArray(parsed[key])) {
+        const arr = [...(parsed[key] as unknown[])];
+        for (let i = 0; i < count && i < arr.length; i++) {
+          arr[i] = values[i];
+        }
+        parsed[key] = arr;
+      }
+    };
+
+    const colors = normalizedSlots.map((s) => normalizeHexColor(s.color));
+    const presets = normalizedSlots.map((s) => s.preset);
+    const types = normalizedSlots.map((s) => (s.materialType || 'PLA').trim() || 'PLA');
+    const colorTypes = normalizedSlots.map(() => '1');
+
+    updateStringArray('filament_colour', colors);
+    updateStringArray('filament_multi_colour', colors);
+    updateStringArray('filament_colour_type', colorTypes);
+    updateStringArray('filament_settings_id', presets);
+    updateStringArray('filament_type', types);
+
+    fs.writeFileSync(newestConfig.fullPath, `${JSON.stringify(parsed, null, '\t')}\n`, 'utf8');
     return true;
   } catch {
     return false;
   }
 }
 
-function launchOrcaSlicer(): boolean {
+/**
+ * One-shot Windows UI Automation watcher scoped strictly to this single sync relaunch.
+ * Waits up to maxWaitMs for OrcaSlicer's startup recovery dialog and clicks its Restore button,
+ * then exits immediately. Never runs on normal launches or real power-loss recoveries.
+ */
+function triggerOneShotOrcaRestoreClick(maxWaitMs = 15000): void {
+  if (process.platform !== 'win32') {
+    return;
+  }
+
+  const psScript = `
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$deadline = [DateTime]::UtcNow.AddMilliseconds(${maxWaitMs})
+while ([DateTime]::UtcNow -lt $deadline) {
+  Start-Sleep -Milliseconds 350
+  $pids = @(Get-Process -Name 'orca-slicer' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+  if ($pids.Count -eq 0) { continue }
+  $root = [System.Windows.Automation.AutomationElement]::RootElement
+  $winCond = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+    [System.Windows.Automation.ControlType]::Window
+  )
+  $windows = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)
+  foreach ($w in $windows) {
+    try {
+      if ($pids -notcontains $w.Current.ProcessId) { continue }
+      $childWins = @($w)
+      $subWins = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $winCond)
+      foreach ($sw in $subWins) { $childWins += $sw }
+      foreach ($dlg in $childWins) {
+        $textCond = New-Object System.Windows.Automation.PropertyCondition(
+          [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+          [System.Windows.Automation.ControlType]::Text
+        )
+        $texts = $dlg.FindAll([System.Windows.Automation.TreeScope]::Descendants, $textCond)
+        $blob = ($dlg.Current.Name + ' ')
+        foreach ($t in $texts) { $blob += ($t.Current.Name + ' ') }
+        if ($blob -notmatch '(?i)restore|recover|backup|unexpected|abnormal|previous project') { continue }
+        $btnCond = New-Object System.Windows.Automation.PropertyCondition(
+          [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+          [System.Windows.Automation.ControlType]::Button
+        )
+        $btns = $dlg.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+        $targetBtn = $null
+        foreach ($b in $btns) {
+          if ($b.Current.Name -match '(?i)^restore$|restore') { $targetBtn = $b; break }
+        }
+        if (-not $targetBtn) {
+          foreach ($b in $btns) {
+            if ($b.Current.Name -match '(?i)^yes$|^ok$') { $targetBtn = $b; break }
+          }
+        }
+        if ($targetBtn) {
+          $inv = $targetBtn.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+          if ($inv) {
+            $inv.Invoke()
+            exit 0
+          }
+        }
+      }
+    } catch {}
+  }
+}
+`;
+
+  try {
+    const child = spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psScript], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    child.unref();
+  } catch {
+    // Non-fatal: user can simply click Restore manually
+  }
+}
+
+async function launchOrcaSlicer(preferredExePath?: string | null): Promise<boolean> {
   if (process.platform !== 'win32') {
     return false;
   }
   const candidates = [
+    preferredExePath || '',
     'C:\\Program Files\\OrcaSlicer\\orca-slicer.exe',
     path.join(process.env.LOCALAPPDATA || '', 'Programs', 'OrcaSlicer', 'orca-slicer.exe'),
+    'C:\\Program Files (x86)\\OrcaSlicer\\orca-slicer.exe',
   ];
   const exePath = candidates.find((p) => p && fs.existsSync(p));
   if (!exePath) {
     return false;
   }
-  const child = spawn(exePath, [], { detached: true, stdio: 'ignore' });
-  child.unref();
-  return true;
+
+  try {
+    const errMsg = await shell.openPath(exePath);
+    if (!errMsg) {
+      return true;
+    }
+  } catch {
+    // Fall through to detached spawn fallback
+  }
+
+  try {
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.ELECTRON_RUN_AS_NODE;
+    const child = spawn(exePath, [], {
+      cwd: path.dirname(exePath),
+      env: cleanEnv,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: false,
+    });
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function registerOrcaSyncRoutes(router: Router, deps: RouteDependencies): void {
@@ -360,14 +598,19 @@ export function registerOrcaSyncRoutes(router: Router, deps: RouteDependencies):
         slots?: OrcaSlotSelection[];
         saveMapping?: boolean;
         relaunchOrca?: boolean;
+        preserveProject?: boolean;
         machineName?: string;
       };
 
       const relaunchOrca = Boolean(body.relaunchOrca);
+      const preserveProject = body.preserveProject !== false;
       const wasRunning = await isOrcaSlicerRunning();
+      const detectedExePath = relaunchOrca && wasRunning ? await getRunningOrcaExePath() : null;
 
       if (relaunchOrca && wasRunning) {
-        const closed = await closeOrcaSlicerGracefully();
+        const closed = preserveProject
+          ? await forceCloseOrcaSlicer(8000)
+          : await closeOrcaSlicerGracefully(25000);
         if (!closed) {
           return sendErrorResponse(
             res,
@@ -451,13 +694,22 @@ export function registerOrcaSyncRoutes(router: Router, deps: RouteDependencies):
       target.filament_mixed_sublayer_ratios = '|||';
 
       const { md5 } = writeOrcaConf(conf);
-      const relaunched = relaunchOrca ? launchOrcaSlicer() : false;
+      const patchedRecovery =
+        relaunchOrca && wasRunning && preserveProject
+          ? patchActiveOrcaRecoveryConfig(conf, normalizedSlots)
+          : false;
+      const relaunched = relaunchOrca ? await launchOrcaSlicer(detectedExePath) : false;
+
+      if (relaunched && wasRunning && preserveProject) {
+        triggerOneShotOrcaRestoreClick(15000);
+      }
 
       return res.json({
         success: true,
         machineName: targetMachineName,
         md5,
         relaunched,
+        patchedRecovery,
         orcaWasRunning: wasRunning,
         slots: normalizedSlots,
       });
