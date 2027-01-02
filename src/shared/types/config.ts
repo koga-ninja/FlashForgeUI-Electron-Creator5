@@ -109,6 +109,7 @@ export interface AppConfig {
   readonly StartAtBoot: boolean;
   readonly StartMinimized: boolean;
   readonly MinimizeToTray: boolean;
+  readonly CloseToTray: boolean;
 }
 
 /**
@@ -151,6 +152,7 @@ export interface MutableAppConfig {
   StartAtBoot: boolean;
   StartMinimized: boolean;
   MinimizeToTray: boolean;
+  CloseToTray: boolean;
 }
 
 /**
@@ -301,6 +303,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   // tray support is not guaranteed on Linux (stock GNOME needs an AppIndicator extension). Opting
   // in after seeing the icon avoids stranding users with no way back to the window.
   MinimizeToTray: false,
+  CloseToTray: false,
 } as const;
 
 /**

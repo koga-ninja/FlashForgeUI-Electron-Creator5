@@ -135,6 +135,9 @@ global.printerBackendManager = undefined;
 // Power save blocker to prevent OS throttling
 let powerSaveBlockerId: number | null = null;
 
+// Tracks explicit app quit (e.g. tray menu Quit / OS shutdown) so CloseToTray does not block exit
+let isQuitting = false;
+
 /**
  * Initialize the debug logging system
  * Sets up file-based debug logging based on config and CLI flags
@@ -537,7 +540,18 @@ const createMainWindow = async (): Promise<void> => {
   });
 
   mainWindow.on('minimize', () => {
+    if (getConfigManager().get('MinimizeToTray') && getTrayService().isAvailable()) {
+      getTrayService().hideToTray();
+      return;
+    }
     console.log('Window minimized - maintaining background activity');
+  });
+
+  mainWindow.on('close', (event) => {
+    if (!isQuitting && getConfigManager().get('CloseToTray') && getTrayService().isAvailable()) {
+      event.preventDefault();
+      getTrayService().hideToTray();
+    }
   });
 
   mainWindow.on('restore', () => {
@@ -1461,6 +1475,7 @@ app.on('window-all-closed', () => {
 
 // Cleanup when app is quitting
 app.on('before-quit', async () => {
+  isQuitting = true;
   try {
     // Remove the tray icon first so it does not linger in the status area during teardown
     getTrayService().destroy();

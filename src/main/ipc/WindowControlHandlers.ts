@@ -60,11 +60,16 @@ export const setupWindowControlHandlers = (): void => {
   });
 
   /**
-   * Handle window close request
-   * Directly quit the app instead of just closing the window
-   * This ensures the process exits properly when using custom title bar
+   * Handle window close request.
+   * With CloseToTray enabled and a tray icon available, hide to the system tray instead of
+   * quitting so the WebUI and background monitoring stay alive. Otherwise quit cleanly.
    */
   ipcMain.on('window-close', () => {
+    if (getConfigManager().get('CloseToTray') && getTrayService().isAvailable()) {
+      getTrayService().hideToTray();
+      return;
+    }
+
     app.quit();
   });
 };

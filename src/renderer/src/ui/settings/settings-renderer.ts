@@ -123,6 +123,7 @@ const INPUT_TO_CONFIG_MAP: Record<string, SettingsConfigKey> = {
   'start-at-boot': 'StartAtBoot',
   'start-minimized': 'StartMinimized',
   'minimize-to-tray': 'MinimizeToTray',
+  'close-to-tray': 'CloseToTray',
 };
 
 class SettingsRenderer {
