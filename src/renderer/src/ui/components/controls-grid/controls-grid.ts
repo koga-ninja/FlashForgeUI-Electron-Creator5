@@ -337,6 +337,17 @@ export class ControlsGridComponent extends BaseComponent {
       return;
     }
 
+    // Require explicit confirmation before pausing or canceling an active print
+    if (mapping.id === 'btn-pause' || mapping.id === 'btn-stop') {
+      const promptMsg =
+        mapping.id === 'btn-stop'
+          ? 'Are you sure you want to cancel the active print? This cannot be undone.'
+          : 'Are you sure you want to pause the active print?';
+      if (!window.confirm(promptMsg)) {
+        return;
+      }
+    }
+
     try {
       // Add visual feedback
       button.classList.add('state-changing');

@@ -45,60 +45,71 @@ function setCardState(panel: HTMLElement, which: 'unavailable' | 'disconnected' 
   panel.querySelector(`.ms-card-${which}`)?.classList.remove('hidden');
 }
 
-/** Render the four slots (swatch + material) from the material-station status. */
+/** Render the four slots (swatch + material) into both standalone and merged Toolheads & Bed cards. */
 function renderMaterialStationCard(status: MaterialStationStatus | null): void {
-  const panel = getCardPanel();
-  if (!panel) {
-    return;
-  }
+  const standalonePanel = getCardPanel();
+  const mergedPanel = $('creator5-temp-panel');
 
-  const indicator = $('ms-card-active-indicator');
-
-  if (!status) {
-    setCardState(panel, 'unavailable');
-    if (indicator) indicator.textContent = '';
-    return;
-  }
-  if (!status.connected) {
-    setCardState(panel, 'disconnected');
-    if (indicator) indicator.textContent = '';
-    return;
-  }
-
-  setCardState(panel, 'active');
-
-  // AD5X and Creator 5 both expose 4 slots with 1-based slot IDs.
-  for (let n = 1; n <= 4; n++) {
-    const slotEl = panel.querySelector(`.ms-card-slot[data-slot="${n}"]`);
-    if (!slotEl) {
-      continue;
-    }
-    const data = status.slots.find((s) => s.slotId === n);
-    const swatch = slotEl.querySelector('.ms-card-swatch') as HTMLElement | null;
-    const material = slotEl.querySelector('.ms-card-slot-material') as HTMLElement | null;
-    const empty = !data || data.isEmpty;
-
-    slotEl.classList.toggle('empty', empty);
-    slotEl.classList.toggle('active', !empty && status.activeSlot === n);
-
-    if (swatch) {
-      if (!empty && data?.materialColor) {
-        swatch.style.backgroundColor = data.materialColor.startsWith('#')
-          ? data.materialColor
-          : `#${data.materialColor}`;
-      } else {
-        swatch.style.backgroundColor = '';
+  if (standalonePanel) {
+    const indicator = $('ms-card-active-indicator');
+    if (!status) {
+      setCardState(standalonePanel, 'unavailable');
+      if (indicator) indicator.textContent = '';
+    } else if (!status.connected) {
+      setCardState(standalonePanel, 'disconnected');
+      if (indicator) indicator.textContent = '';
+    } else {
+      setCardState(standalonePanel, 'active');
+      if (indicator) {
+        indicator.textContent =
+          status.activeSlot !== null && status.activeSlot > 0 ? `Active: Slot ${status.activeSlot}` : '';
       }
     }
-    if (material) {
-      material.textContent = empty ? 'Empty' : data?.materialType || 'Unknown';
-    }
   }
 
-  if (indicator) {
-    indicator.textContent =
-      status.activeSlot !== null && status.activeSlot > 0 ? `Active: Slot ${status.activeSlot}` : '';
+  const mergedIndicator = $('c5-active-slot-indicator');
+  if (mergedIndicator) {
+    mergedIndicator.textContent =
+      status?.connected && status.activeSlot !== null && status.activeSlot > 0
+        ? `Active: T${status.activeSlot}`
+        : '';
   }
+
+  const targets = [standalonePanel, mergedPanel].filter((el): el is HTMLElement => el !== null);
+  for (const panel of targets) {
+    // AD5X and Creator 5 both expose 4 slots with 1-based slot IDs.
+    for (let n = 1; n <= 4; n++) {
+      const slotEl = panel.querySelector(`.ms-card-slot[data-slot="${n}"]`);
+      if (!slotEl) {
+        continue;
+      }
+      const data = status?.connected ? status.slots.find((s) => s.slotId === n) : undefined;
+      const swatch = slotEl.querySelector('.ms-card-swatch') as HTMLElement | null;
+      const material = slotEl.querySelector('.ms-card-slot-material') as HTMLElement | null;
+      const empty = !data || data.isEmpty;
+
+      slotEl.classList.toggle('empty', empty);
+      slotEl.classList.toggle('active', Boolean(status?.connected && !empty && status.activeSlot === n));
+
+      if (swatch) {
+        if (!empty && data?.materialColor) {
+          swatch.style.backgroundColor = data.materialColor.startsWith('#')
+            ? data.materialColor
+            : `#${data.materialColor}`;
+        } else {
+          swatch.style.backgroundColor = '';
+        }
+      }
+      if (material) {
+        material.textContent = !status?.connected ? '--' : empty ? 'Empty' : data?.materialType || 'Unknown';
+      }
+    }
+  }
+}
+
+/** Re-apply the latest cached material-station state after Toolheads & Bed rebuilds its rows. */
+export function applyLatestMaterialStationToMergedCard(): void {
+  renderMaterialStationCard(latestStation);
 }
 
 async function fetchMaterialStationStatus(): Promise<MaterialStationStatus | null> {
@@ -121,8 +132,13 @@ async function fetchMaterialStationStatus(): Promise<MaterialStationStatus | nul
  * disconnected/unavailable states appropriately.
  */
 export async function refreshMaterialStationCard(): Promise<void> {
-  const panel = getCardPanel();
-  if (!panel || panel.offsetParent === null) {
+  const standalonePanel = getCardPanel();
+  const mergedPanel = $('creator5-temp-panel');
+  const hasVisiblePanel =
+    (standalonePanel !== null && standalonePanel.offsetParent !== null) ||
+    (mergedPanel !== null && mergedPanel.offsetParent !== null);
+
+  if (!hasVisiblePanel) {
     return; // not in the layout / hidden — nothing to do
   }
 

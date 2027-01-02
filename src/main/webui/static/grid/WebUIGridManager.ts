@@ -34,6 +34,7 @@ export class WebUIGridManager {
   private readonly changeHandlers = new Set<WebUIGridChangeCallback>();
   private readonly hiddenComponents = new Set<string>();
   private isInitialized = false;
+  private isEditMode = false;
 
   constructor(private readonly containerSelector: string) {}
 
@@ -157,6 +158,7 @@ export class WebUIGridManager {
 
   public enableEdit(): void {
     const grid = this.requireGrid();
+    this.isEditMode = true;
     grid.setStatic(false);
     grid.enableMove(true);
     grid.enableResize(true);
@@ -164,6 +166,7 @@ export class WebUIGridManager {
   }
 
   public disableEdit(): void {
+    this.isEditMode = false;
     if (!this.grid) return;
     this.grid.enableMove(false);
     this.grid.enableResize(false);
@@ -266,7 +269,7 @@ export class WebUIGridManager {
   }
 
   private emitChange(): void {
-    if (this.changeHandlers.size === 0) {
+    if (!this.isEditMode || this.changeHandlers.size === 0) {
       return;
     }
     const snapshot = this.serialize();

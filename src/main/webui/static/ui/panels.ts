@@ -11,15 +11,68 @@
 import type { DeductionSummary, PrinterStatus, SpoolmanStationTracking } from '../app.js';
 import { state } from '../core/AppState.js';
 import { isSpoolmanAvailableForCurrentContext } from '../features/layout-theme.js';
+import { applyLatestMaterialStationToMergedCard } from '../features/material-station.js';
 import { $, hideElement, setTextContent, showElement } from '../shared/dom.js';
 import {
-  formatCompletionTime,
   formatElapsedSeconds,
   formatLifetimeFilament,
   formatLifetimePrintTime,
   formatTime,
   isPrintAdvancing,
 } from '../shared/formatting.js';
+
+let countdownTargetMs: number | null = null;
+let countdownTimerId: number | null = null;
+
+function formatCountdownSeconds(totalSeconds: number): string {
+  const clamped = Math.max(0, Math.floor(totalSeconds));
+  const hours = Math.floor(clamped / 3600);
+  const minutes = Math.floor((clamped % 3600) / 60);
+  const seconds = clamped % 60;
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  if (hours > 0) {
+    return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}`;
+  }
+  return `${pad(minutes)}:${pad(seconds)}`;
+}
+
+function formatTotalDurationSeconds(totalSeconds: number): string {
+  const clamped = Math.max(0, Math.round(totalSeconds));
+  const hours = Math.floor(clamped / 3600);
+  const minutes = Math.floor((clamped % 3600) / 60);
+  const seconds = clamped % 60;
+  if (hours > 0) {
+    return `${hours}h ${minutes}m`;
+  }
+  if (minutes > 0) {
+    return `${minutes}m ${seconds}s`;
+  }
+  return `${seconds}s`;
+}
+
+function renderCountdownTick(): void {
+  if (countdownTargetMs === null) {
+    return;
+  }
+  const remainingSec = Math.max(0, Math.round((countdownTargetMs - Date.now()) / 1000));
+  setTextContent('time-remaining', formatCountdownSeconds(remainingSec));
+}
+
+function setLiveCountdown(targetMs: number | null, staticFallback?: string): void {
+  countdownTargetMs = targetMs;
+  if (targetMs !== null) {
+    renderCountdownTick();
+    if (countdownTimerId === null) {
+      countdownTimerId = window.setInterval(renderCountdownTick, 1000);
+    }
+  } else {
+    if (countdownTimerId !== null) {
+      window.clearInterval(countdownTimerId);
+      countdownTimerId = null;
+    }
+    setTextContent('time-remaining', staticFallback ?? '--:--');
+  }
+}
 
 export function updateConnectionStatus(connected: boolean): void {
   const indicator = $('connection-indicator');
@@ -62,7 +115,11 @@ export function updatePrinterStatus(status: PrinterStatus | null): void {
   setTextContent('extruder-temp', `${extruderTemp}°C / ${extruderTarget}°C`);
 
   if (status.jobName) {
-    setTextContent('current-job', status.jobName);
+    const jobEl = $('current-job');
+    if (jobEl) {
+      jobEl.textContent = status.jobName;
+      jobEl.title = status.jobName;
+    }
 
     const progress = Number.isNaN(status.progress) ? 0 : status.progress;
     const progressPercent = progress <= 1 ? Math.round(progress * 100) : Math.round(progress);
@@ -85,36 +142,70 @@ export function updatePrinterStatus(status: PrinterStatus | null): void {
     }
 
     // Elapsed — prefer seconds precision
+    let elapsedSec: number | null = null;
     if (status.elapsedTimeSeconds !== undefined && !Number.isNaN(status.elapsedTimeSeconds)) {
+      elapsedSec = status.elapsedTimeSeconds;
       setTextContent('elapsed-time', formatElapsedSeconds(status.elapsedTimeSeconds));
     } else if (status.timeElapsed !== undefined && !Number.isNaN(status.timeElapsed)) {
+      elapsedSec = status.timeElapsed * 60;
       setTextContent('elapsed-time', formatTime(status.timeElapsed));
     } else {
       setTextContent('elapsed-time', '--:--');
     }
 
-    // ETA — sourced from the library CompletionTime (null when the print
-    // is not advancing). The isPrintAdvancing gate is belt-and-suspenders.
-    if (!isPrintAdvancing(status.printerState)) {
-      setTextContent('time-remaining', '--:--');
+    // Live countdown timer for Time Remaining
+    let remainingSec: number | null = null;
+    if (status.completionTime) {
+      const parsedMs = Date.parse(status.completionTime);
+      if (Number.isFinite(parsedMs)) {
+        remainingSec = Math.max(0, Math.round((parsedMs - Date.now()) / 1000));
+        if (isPrintAdvancing(status.printerState)) {
+          setLiveCountdown(parsedMs);
+        } else {
+          setLiveCountdown(null, formatCountdownSeconds(remainingSec));
+        }
+      } else {
+        setLiveCountdown(null);
+      }
+    } else if (status.timeRemaining !== undefined && !Number.isNaN(status.timeRemaining)) {
+      remainingSec = Math.max(0, Math.round(status.timeRemaining * 60));
+      if (isPrintAdvancing(status.printerState)) {
+        setLiveCountdown(Date.now() + remainingSec * 1000);
+      } else {
+        setLiveCountdown(null, formatCountdownSeconds(remainingSec));
+      }
     } else {
-      setTextContent('time-remaining', formatCompletionTime(status.completionTime ?? null));
+      setLiveCountdown(null);
     }
 
-    // Weight and length as separate fields
-    if (status.estimatedWeight !== undefined && !Number.isNaN(status.estimatedWeight)) {
+    // Total job time fallback (OrcaSlicer cached exact total time overrides via orca-sync.ts)
+    const totalEl = $('job-total-time');
+    if (totalEl && !totalEl.dataset.orcaFilled) {
+      if (elapsedSec !== null && remainingSec !== null && elapsedSec + remainingSec > 0) {
+        totalEl.textContent = formatTotalDurationSeconds(elapsedSec + remainingSec);
+      } else {
+        totalEl.textContent = '--';
+      }
+    }
+
+    // Weight and length as separate fields (ignore 0g placeholder from Creator 5 API)
+    if (status.estimatedWeight !== undefined && !Number.isNaN(status.estimatedWeight) && status.estimatedWeight > 0) {
       setTextContent('job-weight', `${Math.round(status.estimatedWeight)}g`);
     } else {
       setTextContent('job-weight', '--');
     }
-    if (status.estimatedLength !== undefined && !Number.isNaN(status.estimatedLength)) {
+    if (status.estimatedLength !== undefined && !Number.isNaN(status.estimatedLength) && status.estimatedLength > 0) {
       setTextContent('job-length', `${status.estimatedLength.toFixed(1)}m`);
     } else {
       setTextContent('job-length', '--');
     }
     updateModelPreview(status.thumbnailData);
   } else {
-    setTextContent('current-job', 'No active job');
+    const jobEl = $('current-job');
+    if (jobEl) {
+      jobEl.textContent = 'No active job';
+      jobEl.title = '';
+    }
     setTextContent('progress-percentage', '0%');
     const progressBar = $('progress-bar') as HTMLProgressElement | null;
     if (progressBar) {
@@ -122,7 +213,12 @@ export function updatePrinterStatus(status: PrinterStatus | null): void {
     }
     setTextContent('layer-info', '-- / --');
     setTextContent('elapsed-time', '--:--');
-    setTextContent('time-remaining', '--:--');
+    setLiveCountdown(null);
+    const totalEl = $('job-total-time');
+    if (totalEl) {
+      delete totalEl.dataset.orcaFilled;
+      totalEl.textContent = '--';
+    }
     setTextContent('job-weight', '--');
     setTextContent('job-length', '--');
     updateModelPreview(null);
@@ -181,13 +277,18 @@ export function updateCreator5TemperatureCard(status: PrinterStatus | null): voi
 
   // Rebuild the per-tool rows only when the tool count changes.
   if (toolGrid) {
-    const existingRows = toolGrid.querySelectorAll('.temp-row').length;
+    const existingRows = toolGrid.querySelectorAll('.c5-merged-row').length;
     if (existingRows !== toolTemps.length) {
       toolGrid.innerHTML = toolTemps
         .map(
           (_, i) => `
-        <div class="temp-row">
-          <span>T${i + 1}: <span class="c5-tool-reading" data-tool-reading="${i}">--°C / --°C</span></span>
+        <div class="temp-row c5-merged-row" data-tool-row="${i}">
+          <button type="button" class="ms-card-slot c5-slot-pill" data-slot="${i + 1}" title="Click to configure Slot ${i + 1} material &amp; color">
+            <span class="ms-card-swatch"></span>
+            <span class="c5-tool-label">T${i + 1}</span>
+            <span class="ms-card-slot-material">--</span>
+          </button>
+          <span class="c5-tool-reading" data-tool-reading="${i}">--°C / --°C</span>
           <div class="temp-buttons">
             <button class="temp-btn" data-c5-action="set" data-heater="tool" data-tool="${i}">Set</button>
             <button class="temp-btn" data-c5-action="off" data-heater="tool" data-tool="${i}">Off</button>
@@ -195,6 +296,7 @@ export function updateCreator5TemperatureCard(status: PrinterStatus | null): voi
         </div>`
         )
         .join('');
+      applyLatestMaterialStationToMergedCard();
     }
     toolTemps.forEach((tool, i) => {
       const reading = toolGrid.querySelector(`[data-tool-reading="${i}"]`);
@@ -291,7 +393,9 @@ export function updateFiltrationStatus(mode?: 'external' | 'internal' | 'none'):
 }
 
 export function updateModelPreview(thumbnailData?: string | null): void {
-  const previewContainer = document.querySelector<HTMLElement>('[data-component-id="model-preview"] .panel-content');
+  const previewContainer =
+    document.getElementById('model-preview-image') ||
+    document.querySelector<HTMLElement>('[data-component-id="model-preview"] .panel-content');
   if (!previewContainer) {
     return;
   }
@@ -305,7 +409,8 @@ export function updateModelPreview(thumbnailData?: string | null): void {
     img.src = imageUrl;
     img.alt = 'Model preview';
     img.style.width = '100%';
-    img.style.height = 'auto';
+    img.style.height = '100%';
+    img.style.objectFit = 'contain';
     img.style.display = 'block';
 
     img.onerror = () => {
@@ -554,10 +659,14 @@ function updateButtonStates(printerState: string): void {
 }
 
 function updatePrinterStateCard(status: PrinterStatus | null): void {
-  if (status?.printerState) {
-    setTextContent('printer-status', status.printerState);
-  } else {
-    setTextContent('printer-status', 'Unknown');
+  const rawState = status?.printerState?.trim() || 'Unknown';
+  const displayState = rawState.charAt(0).toUpperCase() + rawState.slice(1);
+  setTextContent('printer-status', displayState);
+
+  const headerBadge = $('header-printer-status');
+  if (headerBadge) {
+    headerBadge.textContent = displayState;
+    headerBadge.dataset.state = rawState.toLowerCase();
   }
 
   if (status?.cumulativePrintTime !== undefined) {

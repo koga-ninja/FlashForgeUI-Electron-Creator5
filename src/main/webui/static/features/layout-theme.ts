@@ -67,6 +67,7 @@ export interface LayoutUiHooks {
 }
 
 let layoutUiHooks: LayoutUiHooks = {};
+let lastAppliedEditMode = false;
 
 export function initializeLayout(hooks: LayoutUiHooks = {}): void {
   layoutUiHooks = { ...hooks };
@@ -168,13 +169,20 @@ export const MOBILE_BREAKPOINT = 768;
 
 export function handleViewportChange(): void {
   const mobile = isMobileViewport();
+  const wasMobile = isMobileLayoutEnabled();
 
-  if (mobile === isMobileLayoutEnabled()) {
+  if (mobile === wasMobile) {
     return;
   }
 
-  if (!mobile && isGridInitialized()) {
-    saveCurrentLayoutSnapshot();
+  // Only flush the layout we are leaving if the user was actively editing it.
+  // Never overwrite the saved desktop layout during passive window resizes.
+  if (lastAppliedEditMode) {
+    if (wasMobile) {
+      saveCurrentMobileOrder();
+    } else if (isGridInitialized()) {
+      saveCurrentLayoutSnapshot(true);
+    }
   }
 
   loadLayoutForCurrentPrinter();
@@ -193,11 +201,11 @@ export function ensureGridInitialized(): void {
   gridManager.initialize({
     column: 12,
     cellHeight: 80,
-    margin: 8,
+    margin: 6,
     staticGrid: true,
-    float: false,
+    float: true,
     animate: true,
-    minRow: 11,
+    minRow: 8,
   });
   gridManager.disableEdit();
   setGridInitialized(true);
@@ -364,15 +372,32 @@ export function applySettings(settings: WebUISettings): void {
     }
   }
 
-  if (!mobile && isGridInitialized()) {
+  const exitingEditMode = lastAppliedEditMode && !settings.editMode;
+  lastAppliedEditMode = settings.editMode;
+
+  if (mobile) {
+    if (settings.editMode) {
+      mobileLayoutManager.enableEdit();
+    } else {
+      if (exitingEditMode) {
+        saveCurrentMobileOrder();
+        showToast('Single-column layout saved', 'success');
+      }
+      mobileLayoutManager.disableEdit();
+    }
+  } else if (isGridInitialized()) {
     if (settings.editMode) {
       gridManager.enableEdit();
     } else {
+      if (exitingEditMode) {
+        saveCurrentLayoutSnapshot(true);
+        showToast('Layout saved', 'success');
+      }
       gridManager.disableEdit();
     }
   }
 
-  updateEditModeToggle(mobile ? false : settings.editMode);
+  updateEditModeToggle(settings.editMode);
 }
 
 export function refreshSettingsUI(settings: WebUISettings): void {
@@ -389,12 +414,19 @@ export function refreshSettingsUI(settings: WebUISettings): void {
     const supported = isComponentSupported(componentId, state.printerFeatures ?? null);
     checkbox.checked = settings.visibleComponents.includes(componentId) && supported;
     checkbox.disabled = !supported;
+    const label = checkbox.closest('label');
+    if (label) {
+      label.classList.toggle('hidden', !supported);
+    }
   });
 
   updateEditModeToggle(settings.editMode);
 }
 
 export function handleLayoutChange(layout: WebUIGridLayout): void {
+  if (!getCurrentSettings().editMode) {
+    return;
+  }
   const serial = getCurrentPrinterSerial();
   if (!serial) {
     return;
@@ -402,7 +434,7 @@ export function handleLayoutChange(layout: WebUIGridLayout): void {
   layoutPersistence.save(layout, serial);
 }
 
-export function saveCurrentLayoutSnapshot(): void {
+export function saveCurrentLayoutSnapshot(immediate = false): void {
   if (!isGridInitialized()) {
     return;
   }
@@ -411,7 +443,25 @@ export function saveCurrentLayoutSnapshot(): void {
     return;
   }
   const snapshot = gridManager.serialize();
-  layoutPersistence.save(snapshot, serial);
+  if (Object.keys(snapshot.components).length === 0) {
+    return;
+  }
+  if (immediate) {
+    layoutPersistence.saveImmediate(snapshot, serial);
+  } else {
+    layoutPersistence.save(snapshot, serial);
+  }
+}
+
+export function saveCurrentMobileOrder(): void {
+  const serial = getCurrentPrinterSerial();
+  if (!serial) {
+    return;
+  }
+  const order = mobileLayoutManager.getOrder();
+  if (order.length > 0) {
+    layoutPersistence.saveMobileOrder(order, serial);
+  }
 }
 
 export function loadLayoutForCurrentPrinter(): void {
@@ -429,7 +479,14 @@ export function loadLayoutForCurrentPrinter(): void {
     mobileLayoutManager.initialize();
     const settings = loadSettingsForSerial(serial);
     updateCurrentSettings(settings);
-    mobileLayoutManager.load(settings.visibleComponents);
+    const savedMobileOrder = layoutPersistence.loadMobileOrder(serial);
+    mobileLayoutManager.load(settings.visibleComponents, savedMobileOrder);
+    mobileLayoutManager.onOrderChange((order) => {
+      const currentSerial = getCurrentPrinterSerial();
+      if (currentSerial) {
+        layoutPersistence.saveMobileOrder(order, currentSerial);
+      }
+    });
     setMobileLayout(true);
   } else {
     ensureGridInitialized();
@@ -495,6 +552,11 @@ export function isSpoolmanAvailableForCurrentContext(): boolean {
 }
 
 export function isComponentSupported(componentId: string, features: PrinterFeatures | null): boolean {
+  // Printer State moved to the header bar; Job Details fields moved into Job Progress and Model Info.
+  if (componentId === 'printer-state' || componentId === 'job-details') {
+    return false;
+  }
+
   if (!features) {
     return true;
   }
@@ -520,7 +582,8 @@ export function isComponentSupported(componentId: string, features: PrinterFeatu
   }
 
   if (componentId === 'material-station') {
-    return Boolean(features.hasMaterialStation);
+    // Merged directly into Toolheads & Bed on multi-tool printers (Creator 5 series).
+    return Boolean(features.hasMaterialStation) && !Boolean(features.hasMultiTool);
   }
 
   return true;

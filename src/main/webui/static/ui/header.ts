@@ -7,8 +7,8 @@
  */
 
 import type { WebUISettings } from '../app.js';
-import { MOBILE_BREAKPOINT } from '../core/AppState.js';
 import { $ } from '../shared/dom.js';
+import { initializeLucideIcons } from '../shared/icons.js';
 
 export interface HeaderEventDependencies {
   getCurrentSettings: () => WebUISettings;
@@ -43,11 +43,6 @@ export function updateEditModeToggle(editMode: boolean): void {
     return;
   }
 
-  if (isMobileViewport()) {
-    toggleButton.style.display = 'none';
-    return;
-  }
-
   toggleButton.style.display = '';
   toggleButton.setAttribute('aria-pressed', editMode ? 'true' : 'false');
   const lockIcon = toggleButton.querySelector<HTMLElement>('.lock-icon');
@@ -59,8 +54,5 @@ export function updateEditModeToggle(editMode: boolean): void {
   if (text) {
     text.textContent = editMode ? 'Exit Edit Mode' : 'Enter Edit Mode';
   }
-}
-
-function isMobileViewport(): boolean {
-  return window.innerWidth <= MOBILE_BREAKPOINT;
+  initializeLucideIcons();
 }

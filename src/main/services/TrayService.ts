@@ -59,6 +59,11 @@ class TrayService {
    */
   private hasShownHideHint = false;
 
+  /**
+   * Optional callback for toggling the always-on-top Camera PiP window from the tray menu.
+   */
+  private cameraPipHandler: (() => void) | null = null;
+
   private constructor() {
     // Singleton - use getTrayService()
   }
@@ -91,19 +96,7 @@ class TrayService {
 
       this.tray = new Tray(icon);
       this.tray.setToolTip(app.getName());
-      this.tray.setContextMenu(
-        Menu.buildFromTemplate([
-          {
-            label: `Show ${app.getName()}`,
-            click: (): void => this.surfaceMainWindow(),
-          },
-          { type: 'separator' },
-          {
-            label: 'Quit',
-            click: (): void => app.quit(),
-          },
-        ])
-      );
+      this.rebuildContextMenu();
 
       // Windows reports single and double clicks as distinct events; both should surface the app.
       this.tray.on('click', () => this.surfaceMainWindow());
@@ -115,6 +108,44 @@ class TrayService {
       log.error(`[Tray] Failed to create system tray icon: ${String(error)}`);
       this.tray = null;
     }
+  }
+
+  /**
+   * Register an optional Camera PiP toggle handler and refresh the tray menu if active.
+   */
+  public setCameraPipHandler(handler: () => void): void {
+    this.cameraPipHandler = handler;
+    this.rebuildContextMenu();
+  }
+
+  private rebuildContextMenu(): void {
+    if (!this.tray) {
+      return;
+    }
+
+    const template: Electron.MenuItemConstructorOptions[] = [
+      {
+        label: `Show ${app.getName()}`,
+        click: (): void => this.surfaceMainWindow(),
+      },
+    ];
+
+    if (this.cameraPipHandler) {
+      template.push({
+        label: 'Camera PiP',
+        click: (): void => this.cameraPipHandler?.(),
+      });
+    }
+
+    template.push(
+      { type: 'separator' },
+      {
+        label: 'Quit',
+        click: (): void => app.quit(),
+      }
+    );
+
+    this.tray.setContextMenu(Menu.buildFromTemplate(template));
   }
 
   /**

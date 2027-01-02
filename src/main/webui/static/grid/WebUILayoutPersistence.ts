@@ -14,10 +14,15 @@ import { DEFAULT_LAYOUT } from './WebUIComponentRegistry.js';
 
 const STORAGE_KEY_PREFIX = 'flashforge-webui-layout-';
 const SETTINGS_KEY_PREFIX = 'flashforge-webui-settings-';
+const MOBILE_ORDER_KEY_PREFIX = 'flashforge-webui-mobile-order-';
 const SAVE_DEBOUNCE_MS = 1000;
 
 function buildLayoutKey(serialNumber: string): string {
   return `${STORAGE_KEY_PREFIX}${serialNumber}`;
+}
+
+function buildMobileOrderKey(serialNumber: string): string {
+  return `${MOBILE_ORDER_KEY_PREFIX}${serialNumber}`;
 }
 
 export class WebUILayoutPersistence {
@@ -38,6 +43,36 @@ export class WebUILayoutPersistence {
     }, SAVE_DEBOUNCE_MS);
 
     this.pendingSaveTimers.set(key, timer);
+  }
+
+  public saveImmediate(layout: WebUIGridLayout, serialNumber: string): void {
+    if (!serialNumber) return;
+    const key = buildLayoutKey(serialNumber);
+    const existingTimer = this.pendingSaveTimers.get(key);
+    if (existingTimer) {
+      window.clearTimeout(existingTimer);
+      this.pendingSaveTimers.delete(key);
+    }
+    this.performSave(key, layout);
+  }
+
+  public loadMobileOrder(serialNumber: string | null | undefined): string[] | null {
+    if (!serialNumber) return null;
+    const raw = window.localStorage.getItem(buildMobileOrderKey(serialNumber));
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return null;
+      return parsed.filter((id): id is string => typeof id === 'string' && id.length > 0);
+    } catch {
+      window.localStorage.removeItem(buildMobileOrderKey(serialNumber));
+      return null;
+    }
+  }
+
+  public saveMobileOrder(order: string[], serialNumber: string): void {
+    if (!serialNumber) return;
+    window.localStorage.setItem(buildMobileOrderKey(serialNumber), JSON.stringify(order));
   }
 
   public load(serialNumber: string | null | undefined): WebUIGridLayout | null {
@@ -76,7 +111,14 @@ export class WebUILayoutPersistence {
       return this.cloneLayout(DEFAULT_LAYOUT);
     }
 
-    window.localStorage.removeItem(buildLayoutKey(serialNumber));
+    const key = buildLayoutKey(serialNumber);
+    const existingTimer = this.pendingSaveTimers.get(key);
+    if (existingTimer) {
+      window.clearTimeout(existingTimer);
+      this.pendingSaveTimers.delete(key);
+    }
+    window.localStorage.removeItem(key);
+    window.localStorage.removeItem(buildMobileOrderKey(serialNumber));
     return this.cloneLayout(DEFAULT_LAYOUT);
   }
 
@@ -88,6 +130,7 @@ export class WebUILayoutPersistence {
   public delete(serialNumber: string): void {
     if (!serialNumber) return;
     window.localStorage.removeItem(buildLayoutKey(serialNumber));
+    window.localStorage.removeItem(buildMobileOrderKey(serialNumber));
   }
 
   public getAllSerialNumbers(): string[] {

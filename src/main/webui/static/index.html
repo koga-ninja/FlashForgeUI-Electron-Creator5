@@ -90,6 +90,7 @@
             <span class="connection-indicator" id="connection-indicator"></span>
             <span id="connection-text">Disconnected</span>
           </div>
+          <span id="header-printer-status" class="header-printer-status" data-state="unknown" title="Printer Status">Unknown</span>
           <button id="logout-button" class="logout-button">Logout</button>
         </div>
       </div>
@@ -119,15 +120,13 @@
               <h3>Panel Visibility</h3>
               <label><input type="checkbox" id="toggle-camera" data-component-id="camera" checked> Camera View</label>
               <label><input type="checkbox" id="toggle-controls" data-component-id="controls" checked> Controls</label>
-              <label><input type="checkbox" id="toggle-model-preview" data-component-id="model-preview" checked> Model Preview</label>
-              <label><input type="checkbox" id="toggle-printer-state" data-component-id="printer-state" checked> Printer State</label>
+              <label><input type="checkbox" id="toggle-model-preview" data-component-id="model-preview" checked> Model Info</label>
               <label><input type="checkbox" id="toggle-temp-control" data-component-id="temp-control" checked> Temperature Control</label>
-              <label><input type="checkbox" id="toggle-creator5-temperature" data-component-id="creator5-temperature" checked> Temperature (Multi-tool)</label>
+              <label><input type="checkbox" id="toggle-creator5-temperature" data-component-id="creator5-temperature" checked> Toolheads &amp; Bed</label>
               <label><input type="checkbox" id="toggle-filtration-tvoc" data-component-id="filtration-tvoc" checked> Filtration &amp; TVOC</label>
               <label><input type="checkbox" id="toggle-spoolman-tracker" data-component-id="spoolman-tracker" checked> Spoolman Tracker</label>
               <label><input type="checkbox" id="toggle-material-station" data-component-id="material-station" checked> Material Station</label>
               <label><input type="checkbox" id="toggle-job-progress" data-component-id="job-progress" checked> Job Progress</label>
-              <label><input type="checkbox" id="toggle-job-details" data-component-id="job-details" checked> Job Details</label>
             </section>
             <section class="settings-section">
               <h3>Layout Customization</h3>

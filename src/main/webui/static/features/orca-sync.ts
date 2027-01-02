@@ -15,6 +15,7 @@ import { apiRequest, onStatusUpdate } from '../core/Transport.js';
 import { showToast } from '../shared/dom.js';
 import { initializeLucideIcons } from '../shared/icons.js';
 import { getCurrentContextId } from './context-switching.js';
+import { sendPrinterCommand } from './job-control.js';
 
 interface OrcaSyncSlot {
   slotId: number;
@@ -55,6 +56,8 @@ interface HdThumbResponse {
   height?: number;
   estimatedWeight?: number;
   estimatedLength?: number;
+  estimatedTimeText?: string;
+  plateType?: string;
 }
 let activeJobName = '';
 let activeTotalLayers = 0;
@@ -63,6 +66,8 @@ let hdThumbJob = '';
 let hdThumbDataUrl: string | null = null;
 let hdThumbWeightGrams: number | null = null;
 let hdThumbLengthMeters: number | null = null;
+let hdThumbTotalTimeText: string | null = null;
+let hdThumbPlateType: string | null = null;
 let hdThumbInFlight = false;
 let hdThumbLastFetchMs = 0;
 let hdThumbMissCount = 0;
@@ -193,9 +198,274 @@ function injectStyles(): void {
       cursor: not-allowed;
     }
 
-    /* Camera Expand / Fullscreen overlay */
-    .orca-cam-expand-btn {
+    /* Header Printer Status Pill */
+    .header-printer-status {
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--text-color, #e0e0e0);
+      white-space: nowrap;
+    }
+    .header-printer-status[data-state="ready"],
+    .header-printer-status[data-state="completed"] {
+      background: rgba(0, 200, 83, 0.16);
+      border-color: rgba(0, 230, 118, 0.5);
+      color: #69f0ae;
+    }
+    .header-printer-status[data-state="printing"] {
+      background: rgba(0, 188, 212, 0.18);
+      border-color: rgba(0, 229, 255, 0.55);
+      color: #4dd0e1;
+    }
+    .header-printer-status[data-state="paused"],
+    .header-printer-status[data-state="heating"],
+    .header-printer-status[data-state="calibrating"],
+    .header-printer-status[data-state="preparing"],
+    .header-printer-status[data-state="busy"] {
+      background: rgba(255, 179, 0, 0.18);
+      border-color: rgba(255, 202, 40, 0.55);
+      color: #ffd54f;
+    }
+    .header-printer-status[data-state="error"],
+    .header-printer-status[data-state="cancelled"] {
+      background: rgba(229, 57, 53, 0.2);
+      border-color: rgba(239, 83, 80, 0.6);
+      color: #ff8a80;
+    }
+
+    /* Merged Toolheads & Bed Card */
+    .c5-merged-row {
+      display: grid !important;
+      grid-template-columns: minmax(110px, 1fr) auto auto;
+      align-items: center !important;
+      gap: 8px !important;
+      padding: 4px 0;
+    }
+    .c5-slot-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 4px 8px;
+      border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      background: rgba(255, 255, 255, 0.04);
+      color: var(--text-color, #e0e0e0);
+      font-size: 0.82rem;
+      cursor: pointer;
+      text-align: left;
+      transition: background 0.15s ease, border-color 0.15s ease;
+      min-width: 0;
+    }
+    .c5-slot-pill:hover {
+      background: rgba(255, 255, 255, 0.1);
+      border-color: rgba(255, 255, 255, 0.28);
+    }
+    .c5-slot-pill.active {
+      border-color: var(--accent-color, #268bd2);
+      background: rgba(38, 139, 210, 0.16);
+      box-shadow: 0 0 0 1px rgba(38, 139, 210, 0.35);
+    }
+    .c5-slot-pill .ms-card-swatch {
+      width: 14px !important;
+      height: 14px !important;
+      border-radius: 50% !important;
+      flex-shrink: 0;
+      border: 1px solid rgba(255, 255, 255, 0.35);
+    }
+    .c5-tool-label {
+      font-weight: 700;
+      font-size: 0.8rem;
+      opacity: 0.92;
+      flex-shrink: 0;
+    }
+    .c5-slot-pill .ms-card-slot-material {
+      font-size: 0.78rem;
+      opacity: 0.85;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .c5-tool-reading {
+      font-family: monospace;
+      font-size: 0.84rem;
+      white-space: nowrap;
+      text-align: right;
+    }
+    .c5-bed-row {
+      margin-top: 6px;
+      padding-top: 8px;
+      border-top: 1px solid rgba(255, 255, 255, 0.1);
+      align-items: center !important;
+    }
+    .c5-bed-info {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .c5-plate-badge {
+      display: inline-block;
+      align-self: flex-start;
+      font-size: 0.72rem;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      opacity: 0.88;
+    }
+
+    /* Job Progress Timers Row */
+    .progress-timers-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-top: 2px;
+    }
+    .progress-timer-cell {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 5px 8px;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      font-size: 0.84rem;
+    }
+    .progress-timer-label {
+      opacity: 0.75;
+    }
+    .progress-timer-value {
+      font-family: monospace;
+      font-weight: 700;
+    }
+
+    /* Model Info Card */
+    .model-info-content {
+      display: flex !important;
+      flex-direction: column !important;
+      gap: 8px !important;
+      overflow: hidden !important;
+    }
+    .model-info-name {
+      font-size: 0.84rem;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      padding: 4px 8px;
+      border-radius: 5px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      max-width: none !important;
+      text-align: left !important;
+    }
+    .model-info-image {
+      flex: 1;
+      min-height: 80px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+    .model-info-image img {
+      max-width: 100%;
+      max-height: 100%;
+      object-fit: contain;
+    }
+    .model-info-stats {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+      padding-top: 6px;
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .model-stat-item {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 4px 6px;
+      border-radius: 5px;
+      background: rgba(255, 255, 255, 0.04);
+    }
+    .model-stat-label {
+      font-size: 0.7rem;
+      opacity: 0.72;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .model-stat-value {
+      font-size: 0.85rem;
+      font-weight: 700;
+      font-family: monospace;
+      margin-top: 1px;
+    }
+
+    /* Danger red styling for Pause & Cancel Print buttons */
+    #btn-pause:not(:disabled),
+    #btn-cancel:not(:disabled) {
+      background: #c62828 !important;
+      border-color: #ef5350 !important;
+      color: #ffffff !important;
+    }
+    #btn-pause:not(:disabled):hover,
+    #btn-cancel:not(:disabled):hover {
+      background: #e53935 !important;
+      border-color: #ff8a80 !important;
+    }
+    #btn-pause:not(:disabled):active,
+    #btn-cancel:not(:disabled):active {
+      background: #b71c1c !important;
+    }
+    #orca-confirm-modal .modal-content {
+      max-width: 440px;
+      width: 92%;
+    }
+    .orca-confirm-body {
+      font-size: 0.92rem;
+      line-height: 1.5;
+      margin-bottom: 6px;
+    }
+    .orca-confirm-job {
+      margin-top: 8px;
+      padding: 6px 10px;
+      border-radius: 5px;
+      background: rgba(255, 255, 255, 0.06);
+      font-family: monospace;
+      font-size: 0.82rem;
+      word-break: break-all;
+      opacity: 0.9;
+    }
+    .orca-confirm-danger-btn {
+      background: #c62828;
+      color: #ffffff;
+      border: 1px solid #ef5350;
+      border-radius: 6px;
+      padding: 8px 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .orca-confirm-danger-btn:hover {
+      background: #e53935;
+    }
+    .orca-confirm-danger-btn:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    /* Camera Expand / PiP controls */
+    .orca-cam-actions {
       margin-left: auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .orca-cam-expand-btn {
       display: inline-flex;
       align-items: center;
       gap: 5px;
@@ -207,10 +477,14 @@ function injectStyles(): void {
       font-size: 0.76rem;
       font-weight: 600;
       cursor: pointer;
-      transition: background 0.15s ease;
+      transition: background 0.15s ease, border-color 0.15s ease;
     }
     .orca-cam-expand-btn:hover {
       background: rgba(255, 255, 255, 0.18);
+    }
+    .orca-cam-expand-btn.active {
+      background: rgba(0, 150, 136, 0.35);
+      border-color: rgba(0, 188, 170, 0.7);
     }
     .orca-cam-expand-btn svg {
       width: 13px;
@@ -281,24 +555,74 @@ function setCameraExpanded(expanded: boolean): void {
   }
 }
 
+async function toggleCameraPip(): Promise<void> {
+  const pipBtn = document.getElementById('orca-cam-pip-btn') as HTMLButtonElement | null;
+  if (pipBtn) {
+    pipBtn.disabled = true;
+  }
+  try {
+    const contextId = getCurrentContextId();
+    const query = contextId ? `?contextId=${encodeURIComponent(contextId)}` : '';
+    const res = await apiRequest<{ success: boolean; open?: boolean; error?: string }>(
+      `/api/orca-sync/camera-pip${query}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'toggle' }),
+      }
+    );
+    if (!res.success) {
+      showToast(res.error || 'Could not open Camera PiP', 'error');
+      return;
+    }
+    if (pipBtn) {
+      pipBtn.classList.toggle('active', Boolean(res.open));
+    }
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : 'Could not toggle Camera PiP', 'error');
+  } finally {
+    if (pipBtn) {
+      pipBtn.disabled = false;
+    }
+  }
+}
+
 export function attachCameraExpandButton(): void {
   const panel = document.getElementById('camera-panel');
   if (!panel) {
     return;
   }
   const header = panel.querySelector('.panel-header');
-  if (header && !document.getElementById('orca-cam-expand-btn')) {
-    const btn = document.createElement('button');
-    btn.id = 'orca-cam-expand-btn';
-    btn.type = 'button';
-    btn.className = 'orca-cam-expand-btn';
-    btn.title = 'Expand camera view (or double-click video)';
-    btn.innerHTML = '<i data-lucide="maximize-2" aria-hidden="true"></i><span>Expand</span>';
-    btn.addEventListener('click', (e) => {
+  if (header && !document.getElementById('orca-cam-actions')) {
+    const actions = document.createElement('div');
+    actions.id = 'orca-cam-actions';
+    actions.className = 'orca-cam-actions';
+
+    const pipBtn = document.createElement('button');
+    pipBtn.id = 'orca-cam-pip-btn';
+    pipBtn.type = 'button';
+    pipBtn.className = 'orca-cam-expand-btn';
+    pipBtn.title = 'Open always-on-top floating Camera PiP window';
+    pipBtn.innerHTML = '<i data-lucide="picture-in-picture-2" aria-hidden="true"></i><span>PiP</span>';
+    pipBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      void toggleCameraPip();
+    });
+
+    const expandBtn = document.createElement('button');
+    expandBtn.id = 'orca-cam-expand-btn';
+    expandBtn.type = 'button';
+    expandBtn.className = 'orca-cam-expand-btn';
+    expandBtn.title = 'Expand camera view (or double-click video)';
+    expandBtn.innerHTML = '<i data-lucide="maximize-2" aria-hidden="true"></i><span>Expand</span>';
+    expandBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       setCameraExpanded(!cameraExpanded);
     });
-    header.appendChild(btn);
+
+    actions.appendChild(pipBtn);
+    actions.appendChild(expandBtn);
+    header.appendChild(actions);
     initializeLucideIcons();
   }
 
@@ -537,7 +861,9 @@ function applyHdThumbnailToDom(): void {
   }
 
   if (hdThumbDataUrl) {
-    const previewContainer = document.querySelector<HTMLElement>('[data-component-id="model-preview"] .panel-content');
+    const previewContainer =
+      document.getElementById('model-preview-image') ||
+      document.querySelector<HTMLElement>('[data-component-id="model-preview"] .panel-content');
     const img = previewContainer?.querySelector<HTMLImageElement>('img');
     if (img && (img.dataset.orcaHd !== activeJobName || img.src !== hdThumbDataUrl)) {
       img.src = hdThumbDataUrl;
@@ -546,12 +872,23 @@ function applyHdThumbnailToDom(): void {
     }
   }
 
+  if (hdThumbTotalTimeText) {
+    const totalEl = document.getElementById('job-total-time');
+    if (totalEl && totalEl.textContent !== hdThumbTotalTimeText) {
+      totalEl.textContent = hdThumbTotalTimeText;
+      totalEl.dataset.orcaFilled = activeJobName;
+    }
+  }
+
   if (hdThumbWeightGrams !== null) {
     const weightEl = document.getElementById('job-weight');
     if (weightEl) {
       const current = (weightEl.textContent || '').trim();
       const formatted = hdThumbWeightGrams < 100 ? `${hdThumbWeightGrams.toFixed(1)}g` : `${Math.round(hdThumbWeightGrams)}g`;
-      if ((current === '--' || current === '' || weightEl.dataset.orcaFilled === activeJobName) && current !== formatted) {
+      if (
+        (current === '--' || current === '0g' || current === '' || weightEl.dataset.orcaFilled === activeJobName) &&
+        current !== formatted
+      ) {
         weightEl.textContent = formatted;
         weightEl.dataset.orcaFilled = activeJobName;
       }
@@ -563,22 +900,47 @@ function applyHdThumbnailToDom(): void {
     if (lengthEl) {
       const current = (lengthEl.textContent || '').trim();
       const formatted = `${hdThumbLengthMeters.toFixed(1)}m`;
-      if ((current === '--' || current === '' || lengthEl.dataset.orcaFilled === activeJobName) && current !== formatted) {
+      if (
+        (current === '--' || current === '0.0m' || current === '' || lengthEl.dataset.orcaFilled === activeJobName) &&
+        current !== formatted
+      ) {
         lengthEl.textContent = formatted;
         lengthEl.dataset.orcaFilled = activeJobName;
       }
     }
   }
+
+  const plateEl = document.getElementById('c5-plate-type');
+  if (plateEl) {
+    if (hdThumbPlateType) {
+      plateEl.textContent = hdThumbPlateType;
+      plateEl.classList.remove('hidden');
+    } else {
+      plateEl.textContent = '';
+      plateEl.classList.add('hidden');
+    }
+  }
 }
 
 function hasCachedOrcaMeta(): boolean {
-  return Boolean(hdThumbDataUrl) || hdThumbWeightGrams !== null || hdThumbLengthMeters !== null;
+  return (
+    Boolean(hdThumbDataUrl) ||
+    hdThumbWeightGrams !== null ||
+    hdThumbLengthMeters !== null ||
+    Boolean(hdThumbTotalTimeText) ||
+    Boolean(hdThumbPlateType)
+  );
 }
 
 async function ensureHdThumbnail(jobName: string, totalLayers: number, forceRefresh = false): Promise<void> {
   if (!jobName) {
     activeJobName = '';
     activeTotalLayers = 0;
+    const plateEl = document.getElementById('c5-plate-type');
+    if (plateEl) {
+      plateEl.textContent = '';
+      plateEl.classList.add('hidden');
+    }
     return;
   }
 
@@ -591,6 +953,8 @@ async function ensureHdThumbnail(jobName: string, totalLayers: number, forceRefr
     hdThumbDataUrl = null;
     hdThumbWeightGrams = null;
     hdThumbLengthMeters = null;
+    hdThumbTotalTimeText = null;
+    hdThumbPlateType = null;
     hdThumbMissCount = 0;
     hdThumbLastFetchMs = 0;
   }
@@ -624,16 +988,27 @@ async function ensureHdThumbnail(jobName: string, totalLayers: number, forceRefr
     }
     const res = await apiRequest<HdThumbResponse>(`/api/orca-sync/hd-thumbnail?${params.toString()}`);
     hdThumbJob = jobName;
-    if (res.success && (res.dataUrl || typeof res.estimatedWeight === 'number' || typeof res.estimatedLength === 'number')) {
+    if (
+      res.success &&
+      (res.dataUrl ||
+        typeof res.estimatedWeight === 'number' ||
+        typeof res.estimatedLength === 'number' ||
+        Boolean(res.estimatedTimeText) ||
+        Boolean(res.plateType))
+    ) {
       hdThumbDataUrl = res.dataUrl ?? null;
       hdThumbWeightGrams = typeof res.estimatedWeight === 'number' ? res.estimatedWeight : null;
       hdThumbLengthMeters = typeof res.estimatedLength === 'number' ? res.estimatedLength : null;
+      hdThumbTotalTimeText = res.estimatedTimeText ?? null;
+      hdThumbPlateType = res.plateType ?? null;
       hdThumbMissCount = 0;
       applyHdThumbnailToDom();
     } else {
       hdThumbDataUrl = null;
       hdThumbWeightGrams = null;
       hdThumbLengthMeters = null;
+      hdThumbTotalTimeText = null;
+      hdThumbPlateType = null;
       hdThumbMissCount += 1;
     }
   } catch {
@@ -641,9 +1016,111 @@ async function ensureHdThumbnail(jobName: string, totalLayers: number, forceRefr
     hdThumbDataUrl = null;
     hdThumbWeightGrams = null;
     hdThumbLengthMeters = null;
+    hdThumbTotalTimeText = null;
+    hdThumbPlateType = null;
     hdThumbMissCount += 1;
   } finally {
     hdThumbInFlight = false;
+  }
+}
+
+let pendingDangerAction: 'pause' | 'cancel' | null = null;
+
+function ensureDangerConfirmModal(): void {
+  if (document.getElementById('orca-confirm-modal')) {
+    return;
+  }
+  const modal = document.createElement('div');
+  modal.id = 'orca-confirm-modal';
+  modal.className = 'modal hidden';
+  modal.setAttribute('role', 'dialog');
+  modal.setAttribute('aria-modal', 'true');
+  modal.setAttribute('aria-labelledby', 'orca-confirm-title');
+  modal.innerHTML = `
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2 id="orca-confirm-title">Confirm Action</h2>
+        <button id="orca-confirm-close" class="close-btn" type="button" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div id="orca-confirm-message" class="orca-confirm-body"></div>
+        <div id="orca-confirm-job" class="orca-confirm-job hidden"></div>
+      </div>
+      <div class="modal-footer">
+        <div class="orca-sync-footer-actions">
+          <button id="orca-confirm-keep" class="secondary-btn" type="button">Keep Printing</button>
+          <button id="orca-confirm-proceed" class="orca-confirm-danger-btn" type="button">Confirm</button>
+        </div>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(modal);
+
+  document.getElementById('orca-confirm-close')?.addEventListener('click', closeDangerConfirmModal);
+  document.getElementById('orca-confirm-keep')?.addEventListener('click', closeDangerConfirmModal);
+  modal.addEventListener('click', (e) => {
+    if (e.target === modal) {
+      closeDangerConfirmModal();
+    }
+  });
+  document.getElementById('orca-confirm-proceed')?.addEventListener('click', () => {
+    void executeConfirmedDangerAction();
+  });
+}
+
+function closeDangerConfirmModal(): void {
+  pendingDangerAction = null;
+  document.getElementById('orca-confirm-modal')?.classList.add('hidden');
+}
+
+function openDangerConfirmModal(action: 'pause' | 'cancel'): void {
+  ensureDangerConfirmModal();
+  pendingDangerAction = action;
+
+  const titleEl = document.getElementById('orca-confirm-title');
+  const msgEl = document.getElementById('orca-confirm-message');
+  const jobEl = document.getElementById('orca-confirm-job');
+  const proceedBtn = document.getElementById('orca-confirm-proceed') as HTMLButtonElement | null;
+
+  if (action === 'cancel') {
+    if (titleEl) titleEl.textContent = 'Cancel Print?';
+    if (msgEl) msgEl.textContent = 'Are you sure you want to cancel the active print? This cannot be undone.';
+    if (proceedBtn) proceedBtn.textContent = 'Cancel Print';
+  } else {
+    if (titleEl) titleEl.textContent = 'Pause Print?';
+    if (msgEl) msgEl.textContent = 'Are you sure you want to pause the active print?';
+    if (proceedBtn) proceedBtn.textContent = 'Pause Print';
+  }
+
+  const jobLabel = activeJobName || document.getElementById('current-job')?.textContent?.trim() || '';
+  if (jobEl) {
+    if (jobLabel && jobLabel !== 'No active job' && jobLabel !== '--') {
+      jobEl.textContent = jobLabel;
+      jobEl.classList.remove('hidden');
+    } else {
+      jobEl.classList.add('hidden');
+    }
+  }
+
+  if (proceedBtn) {
+    proceedBtn.disabled = false;
+  }
+  document.getElementById('orca-confirm-modal')?.classList.remove('hidden');
+}
+
+async function executeConfirmedDangerAction(): Promise<void> {
+  const action = pendingDangerAction;
+  if (!action) {
+    return;
+  }
+  const proceedBtn = document.getElementById('orca-confirm-proceed') as HTMLButtonElement | null;
+  if (proceedBtn) {
+    proceedBtn.disabled = true;
+  }
+  try {
+    await sendPrinterCommand(action === 'cancel' ? 'control/cancel' : 'control/pause');
+  } finally {
+    closeDangerConfirmModal();
   }
 }
 
@@ -654,7 +1131,26 @@ export function setupOrcaSyncHandlers(): void {
   initialized = true;
   injectStyles();
   injectButtonAndModal();
+  ensureDangerConfirmModal();
   attachCameraExpandButton();
+
+  // Intercept Pause / Cancel Print clicks in capture phase so confirmation runs before dispatch
+  document.addEventListener(
+    'click',
+    (event) => {
+      const target = event.target as HTMLElement | null;
+      const button = target?.closest('button') as HTMLButtonElement | null;
+      if (!button || button.disabled) {
+        return;
+      }
+      if (button.id === 'btn-pause' || button.id === 'btn-cancel') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        openDangerConfirmModal(button.id === 'btn-cancel' ? 'cancel' : 'pause');
+      }
+    },
+    true
+  );
 
   onStatusUpdate((status) => {
     const job = (status.jobName || '').trim();
@@ -671,8 +1167,7 @@ export function setupOrcaSyncHandlers(): void {
     if (job) {
       void ensureHdThumbnail(job, layers, startedNewPrint);
     } else {
-      activeJobName = '';
-      activeTotalLayers = 0;
+      void ensureHdThumbnail('', 0);
     }
   });
 
@@ -692,8 +1187,12 @@ export function setupOrcaSyncHandlers(): void {
   observer.observe(document.body, { childList: true, subtree: true });
 
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && cameraExpanded) {
-      setCameraExpanded(false);
+    if (e.key === 'Escape') {
+      if (pendingDangerAction) {
+        closeDangerConfirmModal();
+      } else if (cameraExpanded) {
+        setCameraExpanded(false);
+      }
     }
   });
 }

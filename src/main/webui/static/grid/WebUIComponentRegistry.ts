@@ -35,10 +35,10 @@ const COMPONENT_DEFINITIONS: Record<string, WebUIComponentDefinition> = {
   },
   'model-preview': {
     id: 'model-preview',
-    displayName: 'Model Preview',
-    defaultSize: { w: 6, h: 2 },
+    displayName: 'Model Info',
+    defaultSize: { w: 6, h: 4 },
     minSize: { w: 2, h: 2 },
-    defaultPosition: { x: 6, y: 4 },
+    defaultPosition: { x: 6, y: 6 },
   },
   'printer-state': {
     id: 'printer-state',
@@ -56,24 +56,24 @@ const COMPONENT_DEFINITIONS: Record<string, WebUIComponentDefinition> = {
   },
   'creator5-temperature': {
     id: 'creator5-temperature',
-    displayName: 'Temperature (Multi-tool)',
-    defaultSize: { w: 3, h: 4 },
-    minSize: { w: 2, h: 3 },
-    defaultPosition: { x: 3, y: 6 },
+    displayName: 'Toolheads & Bed',
+    defaultSize: { w: 6, h: 4 },
+    minSize: { w: 3, h: 3 },
+    defaultPosition: { x: 0, y: 6 },
   },
   'filtration-tvoc': {
     id: 'filtration-tvoc',
     displayName: 'Filtration & TVOC',
     defaultSize: { w: 3, h: 2 },
     minSize: { w: 2, h: 2 },
-    defaultPosition: { x: 0, y: 8 },
+    defaultPosition: { x: 0, y: 10 },
   },
   'job-progress': {
     id: 'job-progress',
     displayName: 'Job Progress',
     defaultSize: { w: 6, h: 2 },
     minSize: { w: 2, h: 2 },
-    defaultPosition: { x: 6, y: 6 },
+    defaultPosition: { x: 6, y: 4 },
   },
   'job-details': {
     id: 'job-details',
@@ -119,7 +119,7 @@ const COMPONENT_TEMPLATES: Record<string, WebUIComponentTemplate> = {
         <div class="panel-content">
           <div class="btn-row">
             <button id="btn-led-on" class="control-btn">LED On</button>
-            <button id="btn-clear-status" class="control-btn">Clear Status</button>
+            <button id="btn-clear-status" class="control-btn">Plate Cleared</button>
           </div>
           <div class="btn-row">
             <button id="btn-led-off" class="control-btn">LED Off</button>
@@ -148,9 +148,26 @@ const COMPONENT_TEMPLATES: Record<string, WebUIComponentTemplate> = {
     id: 'model-preview',
     html: `
       <div class="panel" id="model-preview-panel">
-        <div class="panel-header">Model Preview</div>
-        <div class="panel-content" id="model-preview">
-          <div class="no-preview">No preview available</div>
+        <div class="panel-header">Model Info</div>
+        <div class="panel-content model-info-content" id="model-preview">
+          <div id="current-job" class="model-info-name" title="">No active job</div>
+          <div id="model-preview-image" class="model-info-image">
+            <div class="no-preview">No preview available</div>
+          </div>
+          <div class="model-info-stats">
+            <div class="model-stat-item">
+              <span class="model-stat-label">Total Time</span>
+              <span id="job-total-time" class="model-stat-value">--</span>
+            </div>
+            <div class="model-stat-item">
+              <span class="model-stat-label">Weight</span>
+              <span id="job-weight" class="model-stat-value">--</span>
+            </div>
+            <div class="model-stat-item">
+              <span class="model-stat-label">Length</span>
+              <span id="job-length" class="model-stat-value">--</span>
+            </div>
+          </div>
         </div>
       </div>
     `,
@@ -205,15 +222,21 @@ const COMPONENT_TEMPLATES: Record<string, WebUIComponentTemplate> = {
     id: 'creator5-temperature',
     html: `
       <div class="panel" id="creator5-temp-panel">
-        <div class="panel-header">Temperature</div>
+        <div class="panel-header">
+          <span>Toolheads &amp; Bed</span>
+          <span class="ms-card-active-indicator" id="c5-active-slot-indicator"></span>
+        </div>
         <div class="panel-content">
           <div class="c5-temps-unavailable hidden" id="c5-temps-unavailable">
             Per-tool temperature control is not available for this printer.
           </div>
           <div class="c5-temps-body" id="c5-temps-body">
             <div class="c5-tool-grid" id="c5-tool-grid"></div>
-            <div class="temp-row">
-              <span>Bed: <span id="c5-bed-temp">--°C / --°C</span></span>
+            <div class="temp-row c5-bed-row">
+              <div class="c5-bed-info">
+                <span>Bed: <span id="c5-bed-temp">--°C / --°C</span></span>
+                <span id="c5-plate-type" class="c5-plate-badge hidden"></span>
+              </div>
               <div class="temp-buttons">
                 <button class="temp-btn" data-c5-action="set" data-heater="bed">Set</button>
                 <button class="temp-btn" data-c5-action="off" data-heater="bed">Off</button>
@@ -258,15 +281,25 @@ const COMPONENT_TEMPLATES: Record<string, WebUIComponentTemplate> = {
       <div class="panel" id="job-progress-panel">
         <div class="panel-header">Job Progress</div>
         <div class="panel-content">
-          <div class="job-row">
-            <span>Current Job:</span>
-            <span id="current-job">No active job</span>
-          </div>
           <div class="progress-row">
             <span>Progress:</span>
             <span id="progress-percentage">0%</span>
           </div>
           <progress id="progress-bar" value="0" max="100"></progress>
+          <div class="detail-row">
+            <span>Layer:</span>
+            <span id="layer-info">-- / --</span>
+          </div>
+          <div class="progress-timers-row">
+            <div class="progress-timer-cell">
+              <span class="progress-timer-label">Remaining:</span>
+              <span id="time-remaining" class="progress-timer-value">--:--</span>
+            </div>
+            <div class="progress-timer-cell">
+              <span class="progress-timer-label">Elapsed:</span>
+              <span id="elapsed-time" class="progress-timer-value">--:--</span>
+            </div>
+          </div>
         </div>
       </div>
     `,

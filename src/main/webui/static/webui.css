@@ -368,7 +368,7 @@ body {
 /* Main Layout */
 .main-layout {
   flex: 1;
-  padding: 12px;      /* Match Electron (was 20px) */
+  padding: 6px;
   overflow: auto;
   background: radial-gradient(circle at top left, color-mix(in srgb, var(--theme-primary) 8%, transparent), transparent 45%);
 }
@@ -380,8 +380,8 @@ body {
 }
 
 .grid-stack {
-  gap: 12px;        /* Match Electron (was 16px) */
-  padding: 12px;    /* Add padding like Electron */
+  gap: 8px;
+  padding: 4px;
 }
 
 .grid-stack-item {
@@ -410,11 +410,11 @@ body {
 
 .panel {
   background-color: var(--card-bg);
-  border-radius: 12px;
-  padding: 16px;
+  border-radius: 10px;
+  padding: 10px 12px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 8px;
   height: 100%;
   border: 1px solid var(--border-color);
   box-shadow: var(--shadow-sm);
@@ -427,18 +427,21 @@ body {
 }
 
 .panel-header {
-  font-size: 18px;
+  font-size: 14px;
   font-weight: 600;
+  line-height: 1.25;
+  padding-bottom: 5px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
   color: var(--text-color);
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
 }
 
 .panel-content {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 6px;
   color: var(--text-color-secondary);
   flex: 1;
   overflow-y: auto;
@@ -1802,7 +1805,52 @@ body {
 }
 
 .webui-grid-mobile .panel {
-  min-height: 200px;
+  min-height: auto;
+}
+
+.mobile-reorder-controls {
+  display: none;
+  margin-left: auto;
+  align-items: center;
+  gap: 4px;
+}
+
+.panel-header .orca-cam-actions + .mobile-reorder-controls,
+.panel-header .mobile-reorder-controls + .orca-cam-actions {
+  margin-left: 6px;
+}
+
+.webui-grid-mobile.edit-mode .mobile-panel-container {
+  border: 2px dashed var(--primary-alpha-35);
+  border-radius: 12px;
+}
+
+.webui-grid-mobile.edit-mode .mobile-reorder-controls {
+  display: inline-flex;
+}
+
+.mobile-reorder-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 24px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-color);
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.mobile-reorder-btn:hover:not(:disabled) {
+  background: var(--primary-alpha-25, rgba(0, 150, 136, 0.35));
+}
+
+.mobile-reorder-btn:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
 }
 
 @media (max-width: 768px) {
@@ -1815,13 +1863,8 @@ body {
     display: flex !important;
   }
 
-  /* Hide edit mode toggle on mobile */
-  .edit-mode-toggle {
-    display: none !important;
-  }
-
   .main-layout {
-    padding: 12px;
+    padding: 6px;
   }
 
   .header {

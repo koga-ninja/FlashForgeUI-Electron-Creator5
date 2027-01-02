@@ -9,12 +9,17 @@
 
 import { execFile, spawn } from 'child_process';
 import * as crypto from 'crypto';
-import { app } from 'electron';
+import { app, BrowserWindow, screen } from 'electron';
 import type { Response, Router } from 'express';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { promisify } from 'util';
+import { resolveAndEnsureCameraStream } from '../../../services/CameraStreamCoordinator.js';
+import { getGo2rtcBinaryManager } from '../../../services/Go2rtcBinaryManager.js';
+import { getGo2rtcService } from '../../../services/Go2rtcService.js';
+import { getTrayService } from '../../../services/TrayService.js';
+import { getCameraUserConfig, resolveCameraConfig } from '../../../utils/camera-utils.js';
 import { toAppError } from '../../../utils/error.utils.js';
 import type { AuthenticatedRequest } from '../auth-middleware.js';
 import { type RouteDependencies, resolveContext, sendErrorResponse } from './route-helpers.js';
@@ -499,6 +504,8 @@ export function registerOrcaSyncRoutes(router: Router, deps: RouteDependencies):
         dataUrl: match.base64 ? `data:image/png;base64,${match.base64}` : undefined,
         estimatedWeight: match.weightGrams,
         estimatedLength: match.lengthMeters,
+        estimatedTimeText: match.estimatedTimeText,
+        plateType: match.plateType,
       });
     } catch (error) {
       const appError = toAppError(error);
@@ -506,7 +513,46 @@ export function registerOrcaSyncRoutes(router: Router, deps: RouteDependencies):
     }
   });
 
+  router.get('/orca-sync/camera-pip', (_req: AuthenticatedRequest, res: Response) => {
+    return res.json({
+      success: true,
+      open: isCameraPipOpen(),
+      pinned: cameraPipPinned,
+    });
+  });
+
+  router.post('/orca-sync/camera-pip', async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as { action?: 'toggle' | 'open' | 'close' };
+      const action = body.action ?? 'toggle';
+
+      if (action === 'close' || (action === 'toggle' && isCameraPipOpen())) {
+        closeCameraPipWindow();
+        return res.json({ success: true, open: false, pinned: cameraPipPinned });
+      }
+
+      const contextResult = resolveContext(req, deps, {
+        requireBackendReady: true,
+        requireBackendInstance: true,
+      });
+      if (!contextResult.success) {
+        return sendErrorResponse(res, contextResult.statusCode, contextResult.error);
+      }
+
+      const opened = await openCameraPipWindow(deps, contextResult.contextId);
+      if (!opened.success) {
+        return sendErrorResponse(res, 503, opened.error || 'Camera not available for this printer');
+      }
+
+      return res.json({ success: true, open: true, pinned: cameraPipPinned });
+    } catch (error) {
+      const appError = toAppError(error);
+      return sendErrorResponse(res, 500, appError.message);
+    }
+  });
+
   startHdThumbnailBackgroundCapture(deps);
+  registerCameraPipLifecycle(deps);
 }
 
 interface HdThumbCandidate {
@@ -522,6 +568,8 @@ interface ExtractedThumb {
   mtimeMs: number;
   weightGrams?: number;
   lengthMeters?: number;
+  estimatedTimeText?: string;
+  plateType?: string;
   source?: 'live' | 'cache';
 }
 
@@ -531,6 +579,8 @@ interface CachedThumbMeta {
   mtimeMs?: number;
   weightGrams?: number;
   lengthMeters?: number;
+  estimatedTimeText?: string;
+  plateType?: string;
 }
 
 let hdCaptureTimerStarted = false;
@@ -580,6 +630,8 @@ function saveHdThumbToCache(jobName: string, thumb: ExtractedThumb): void {
       mtimeMs: thumb.mtimeMs,
       weightGrams: thumb.weightGrams,
       lengthMeters: thumb.lengthMeters,
+      estimatedTimeText: thumb.estimatedTimeText,
+      plateType: thumb.plateType,
     };
     fs.writeFileSync(metaFile, `${JSON.stringify(meta)}\n`, 'utf8');
     fs.utimesSync(metaFile, mtime, mtime);
@@ -598,6 +650,8 @@ function loadHdThumbFromCache(jobName: string): ExtractedThumb | null {
     let mtimeMs = 0;
     let weightGrams: number | undefined;
     let lengthMeters: number | undefined;
+    let estimatedTimeText: string | undefined;
+    let plateType: string | undefined;
 
     if (fs.existsSync(cacheFile)) {
       const stat = fs.statSync(cacheFile);
@@ -620,12 +674,18 @@ function loadHdThumbFromCache(jobName: string): ExtractedThumb | null {
       if (typeof parsed.lengthMeters === 'number' && Number.isFinite(parsed.lengthMeters)) {
         lengthMeters = parsed.lengthMeters;
       }
+      if (typeof parsed.estimatedTimeText === 'string' && parsed.estimatedTimeText.trim()) {
+        estimatedTimeText = parsed.estimatedTimeText.trim();
+      }
+      if (typeof parsed.plateType === 'string' && parsed.plateType.trim()) {
+        plateType = parsed.plateType.trim();
+      }
       if (!mtimeMs) {
         mtimeMs = typeof parsed.mtimeMs === 'number' ? parsed.mtimeMs : stat.mtimeMs;
       }
     }
 
-    if (!base64 && weightGrams === undefined && lengthMeters === undefined) {
+    if (!base64 && weightGrams === undefined && lengthMeters === undefined && !estimatedTimeText && !plateType) {
       return null;
     }
 
@@ -636,6 +696,8 @@ function loadHdThumbFromCache(jobName: string): ExtractedThumb | null {
       mtimeMs,
       weightGrams,
       lengthMeters,
+      estimatedTimeText,
+      plateType,
       source: 'cache',
     };
   } catch {
@@ -751,7 +813,7 @@ function readGcodeHeaderChunk(filePath: string, maxBytes = 327680): string {
   }
 }
 
-function readGcodeTailChunk(filePath: string, maxBytes = 32768): string {
+function readGcodeTailChunk(filePath: string, maxBytes = 65536): string {
   const fd = fs.openSync(filePath, 'r');
   try {
     const stat = fs.fstatSync(fd);
@@ -780,7 +842,28 @@ function sumCsvNumbers(raw: string): number | undefined {
   return total > 0 ? total : undefined;
 }
 
-function extractFilamentStats(header: string, tail: string): { weightGrams?: number; lengthMeters?: number } {
+function formatEstimatedTimeFromHeader(combined: string): string | undefined {
+  const m = combined.match(/;\s*estimated printing time[^=]*=\s*(.+)/i);
+  if (!m) {
+    return undefined;
+  }
+  const raw = m[1].trim();
+  const d = Number(raw.match(/(\d+)\s*d/i)?.[1] ?? 0);
+  const h = Number(raw.match(/(\d+)\s*h/i)?.[1] ?? 0);
+  const min = Number(raw.match(/(\d+)\s*m/i)?.[1] ?? 0);
+  const s = Number(raw.match(/(\d+)\s*s/i)?.[1] ?? 0);
+  const parts: string[] = [];
+  if (d > 0) parts.push(`${d}d`);
+  if (h > 0) parts.push(`${h}h`);
+  if (min > 0) parts.push(`${min}m`);
+  if (s > 0 && d === 0 && h === 0) parts.push(`${s}s`);
+  return parts.length > 0 ? parts.join(' ') : undefined;
+}
+
+function extractFilamentStats(
+  header: string,
+  tail: string
+): { weightGrams?: number; lengthMeters?: number; estimatedTimeText?: string; plateType?: string } {
   const combined = `${header}\n${tail}`;
   let weightGrams: number | undefined;
   let lengthMeters: number | undefined;
@@ -819,9 +902,19 @@ function extractFilamentStats(header: string, tail: string): { weightGrams?: num
     }
   }
 
+  const estimatedTimeText = formatEstimatedTimeFromHeader(combined);
+
+  let plateType: string | undefined;
+  const plateMatch = combined.match(/;\s*curr_bed_type\s*=\s*(.+)/i);
+  if (plateMatch && plateMatch[1].trim()) {
+    plateType = plateMatch[1].trim();
+  }
+
   return {
     weightGrams: weightGrams !== undefined ? Math.round(weightGrams * 100) / 100 : undefined,
     lengthMeters: lengthMeters !== undefined ? Math.round(lengthMeters * 100) / 100 : undefined,
+    estimatedTimeText,
+    plateType,
   };
 }
 
@@ -938,12 +1031,13 @@ function findOrcaHdThumbnail(jobName: string, totalLayers: number): ExtractedThu
   } catch {
     // Non-fatal tail read error
   }
-  const { weightGrams, lengthMeters } = extractFilamentStats(bestCandidate.header, tail);
+  const { weightGrams, lengthMeters, estimatedTimeText, plateType } = extractFilamentStats(bestCandidate.header, tail);
 
-  if (!bestCandidate.thumb && weightGrams === undefined && lengthMeters === undefined) {
+  if (!bestCandidate.thumb && weightGrams === undefined && lengthMeters === undefined && !estimatedTimeText && !plateType) {
     return null;
   }
 
+  // Require at least one strong signal (time match, layer match, or model name match)
   return {
     width: bestCandidate.thumb?.width ?? 0,
     height: bestCandidate.thumb?.height ?? 0,
@@ -951,5 +1045,426 @@ function findOrcaHdThumbnail(jobName: string, totalLayers: number): ExtractedThu
     mtimeMs: bestCandidate.cand.mtimeMs,
     weightGrams,
     lengthMeters,
+    estimatedTimeText,
+    plateType,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Always-on-Top Floating Camera Picture-in-Picture (PiP) Window
+// ---------------------------------------------------------------------------
+
+interface PipBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+let cameraPipWindow: BrowserWindow | null = null;
+let cameraPipPinned = true;
+let cameraPipLifecycleRegistered = false;
+
+function getCameraPipBoundsPath(): string {
+  return path.join(app.getPath('userData'), 'camera-pip-bounds.json');
+}
+
+function loadCameraPipBounds(): PipBounds {
+  const workArea = screen.getPrimaryDisplay().workArea;
+  const fallback: PipBounds = {
+    width: 420,
+    height: 270,
+    x: Math.round(workArea.x + workArea.width - 444),
+    y: Math.round(workArea.y + workArea.height - 294),
+  };
+
+  try {
+    const raw = fs.readFileSync(getCameraPipBoundsPath(), 'utf8');
+    const parsed = JSON.parse(raw) as Partial<PipBounds>;
+    const width = typeof parsed.width === 'number' && parsed.width >= 240 ? Math.round(parsed.width) : fallback.width;
+    const height = typeof parsed.height === 'number' && parsed.height >= 150 ? Math.round(parsed.height) : fallback.height;
+    const x = typeof parsed.x === 'number' && Number.isFinite(parsed.x) ? Math.round(parsed.x) : fallback.x;
+    const y = typeof parsed.y === 'number' && Number.isFinite(parsed.y) ? Math.round(parsed.y) : fallback.y;
+
+    // Ensure saved position is still visible on a connected display
+    const display = screen.getDisplayMatching({ x, y, width, height });
+    const wa = display.workArea;
+    const clampedX = Math.min(Math.max(x, wa.x), Math.max(wa.x, wa.x + wa.width - Math.min(width, wa.width)));
+    const clampedY = Math.min(Math.max(y, wa.y), Math.max(wa.y, wa.y + wa.height - Math.min(height, wa.height)));
+    return { x: clampedX, y: clampedY, width, height };
+  } catch {
+    return fallback;
+  }
+}
+
+function saveCameraPipBounds(win: BrowserWindow): void {
+  try {
+    if (win.isDestroyed()) {
+      return;
+    }
+    const b = win.getBounds();
+    const filePath = getCameraPipBoundsPath();
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, `${JSON.stringify({ x: b.x, y: b.y, width: b.width, height: b.height })}\n`, 'utf8');
+  } catch {
+    // Non-fatal bounds save error
+  }
+}
+
+function isCameraPipOpen(): boolean {
+  return Boolean(cameraPipWindow && !cameraPipWindow.isDestroyed());
+}
+
+function closeCameraPipWindow(): void {
+  if (cameraPipWindow && !cameraPipWindow.isDestroyed()) {
+    saveCameraPipBounds(cameraPipWindow);
+    cameraPipWindow.close();
+  }
+  cameraPipWindow = null;
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function buildCameraPipHtml(options: {
+  title: string;
+  apiUrl: string;
+  streamName: string;
+  streamType: 'mjpeg' | 'rtsp';
+  mode: string;
+}): string {
+  const safeTitle = escapeHtml(options.title);
+  const encodedStream = encodeURIComponent(options.streamName);
+  const encodedMode = encodeURIComponent(options.mode || 'webrtc,mse,mjpeg');
+  const mjpegUrl = `${options.apiUrl}/api/stream.mjpeg?src=${encodedStream}`;
+  const iframeUrl = `${options.apiUrl}/stream.html?src=${encodedStream}&mode=${encodedMode}`;
+  const isMjpeg = options.streamType === 'mjpeg';
+
+  const mediaMarkup = isMjpeg
+    ? `<img id="pip-media" class="pip-media contain" src="${escapeHtml(mjpegUrl)}" alt="Camera stream" draggable="false" />`
+    : `<iframe id="pip-media" class="pip-media" src="${escapeHtml(iframeUrl)}" allow="autoplay"></iframe>`;
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>${safeTitle} — Camera PiP</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #050a0c;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    color: #e6f2f2;
+  }
+  .pip-frame {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    overflow: hidden;
+    -webkit-app-region: drag;
+  }
+  .pip-media {
+    width: 100%;
+    height: 100%;
+    display: block;
+    border: none;
+    pointer-events: none;
+    background: #000;
+  }
+  .pip-media.contain { object-fit: contain; }
+  .pip-media.cover { object-fit: cover; }
+  .pip-overlay {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 8px;
+    background: linear-gradient(180deg, rgba(0, 0, 0, 0.78) 0%, rgba(0, 0, 0, 0) 100%);
+    opacity: 0;
+    transition: opacity 0.16s ease;
+  }
+  .pip-frame:hover .pip-overlay { opacity: 1; }
+  .pip-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .pip-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #00e676;
+    box-shadow: 0 0 6px #00e676;
+    flex-shrink: 0;
+  }
+  .pip-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    -webkit-app-region: no-drag;
+  }
+  .pip-btn {
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    background: rgba(15, 24, 28, 0.72);
+    color: #e6f2f2;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 7px;
+    border-radius: 4px;
+    cursor: pointer;
+    line-height: 1.2;
+    transition: background 0.14s ease, border-color 0.14s ease;
+  }
+  .pip-btn:hover { background: rgba(38, 60, 68, 0.92); }
+  .pip-btn.active {
+    background: rgba(0, 150, 136, 0.78);
+    border-color: rgba(0, 229, 200, 0.75);
+  }
+  .pip-btn.close:hover {
+    background: rgba(220, 53, 69, 0.88);
+    border-color: rgba(255, 110, 125, 0.85);
+  }
+  .pip-status {
+    position: absolute;
+    inset: 0;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    color: rgba(255, 255, 255, 0.75);
+    background: rgba(0, 0, 0, 0.55);
+    pointer-events: none;
+  }
+  .pip-status.visible { display: flex; }
+</style>
+</head>
+<body>
+  <div class="pip-frame">
+    ${mediaMarkup}
+    <div id="pip-status" class="pip-status">Reconnecting camera...</div>
+    <div class="pip-overlay">
+      <div class="pip-title"><span class="pip-dot"></span><span>${safeTitle}</span></div>
+      <div class="pip-controls">
+        <button id="btn-pin" class="pip-btn active" type="button" title="Toggle Always on Top">Pin</button>
+        ${isMjpeg ? '<button id="btn-fit" class="pip-btn" type="button" title="Toggle Fit / Fill">Fill</button>' : ''}
+        <button id="btn-close" class="pip-btn close" type="button" title="Close PiP (Esc)">&times;</button>
+      </div>
+    </div>
+  </div>
+  <script>
+    (function () {
+      var pinned = true;
+      var cover = false;
+      var pinBtn = document.getElementById('btn-pin');
+      var fitBtn = document.getElementById('btn-fit');
+      var closeBtn = document.getElementById('btn-close');
+      var media = document.getElementById('pip-media');
+      var statusEl = document.getElementById('pip-status');
+
+      if (pinBtn) {
+        pinBtn.addEventListener('click', function () {
+          pinned = !pinned;
+          pinBtn.classList.toggle('active', pinned);
+          pinBtn.textContent = pinned ? 'Pin' : 'Unpinned';
+          document.title = 'pip:pin:' + (pinned ? '1' : '0') + ':' + Date.now();
+        });
+      }
+
+      if (fitBtn && media) {
+        fitBtn.addEventListener('click', function () {
+          cover = !cover;
+          media.classList.toggle('cover', cover);
+          media.classList.toggle('contain', !cover);
+          fitBtn.classList.toggle('active', cover);
+          fitBtn.textContent = cover ? 'Fit' : 'Fill';
+        });
+      }
+
+      if (closeBtn) {
+        closeBtn.addEventListener('click', function () {
+          window.close();
+        });
+      }
+
+      document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape') {
+          window.close();
+        }
+      });
+
+      if (media && media.tagName === 'IMG') {
+        var baseUrl = ${JSON.stringify(mjpegUrl)};
+        var retryTimer = null;
+        media.addEventListener('load', function () {
+          if (statusEl) statusEl.classList.remove('visible');
+        });
+        media.addEventListener('error', function () {
+          if (statusEl) statusEl.classList.add('visible');
+          if (retryTimer) clearTimeout(retryTimer);
+          retryTimer = setTimeout(function () {
+            media.src = baseUrl + '&t=' + Date.now();
+          }, 3000);
+        });
+      }
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+async function openCameraPipWindow(
+  deps: RouteDependencies,
+  contextId?: string
+): Promise<{ success: boolean; error?: string }> {
+  const targetContextId = contextId || deps.contextManager.getActiveContextId();
+  if (!targetContextId) {
+    return { success: false, error: 'No active printer connected' };
+  }
+
+  const context = deps.contextManager.getContext(targetContextId);
+  const backend = deps.backendManager.getBackendForContext(targetContextId);
+  if (!context || !backend) {
+    return { success: false, error: 'Printer backend is not ready' };
+  }
+
+  const cameraConfig = resolveCameraConfig({
+    printerIpAddress: context.printerDetails.IPAddress,
+    printerFeatures: backend.getBackendStatus().features,
+    userConfig: getCameraUserConfig(targetContextId),
+  });
+  if (!cameraConfig.isAvailable || !cameraConfig.streamUrl || !cameraConfig.streamType) {
+    return { success: false, error: 'Camera is not available on the active printer' };
+  }
+
+  const ensured = await resolveAndEnsureCameraStream({
+    contextId: targetContextId,
+    printerIpAddress: context.printerDetails.IPAddress,
+    printerFeatures: backend.getBackendStatus().features,
+    userConfig: getCameraUserConfig(targetContextId),
+    go2rtcService: getGo2rtcService(),
+  });
+  if (!ensured) {
+    return { success: false, error: 'Could not start camera stream for PiP' };
+  }
+
+  const apiUrl = getGo2rtcBinaryManager().getApiUrl();
+  const title = context.printerDetails.Name || 'Printer';
+  const html = buildCameraPipHtml({
+    title,
+    apiUrl,
+    streamName: ensured.streamConfig.streamName,
+    streamType: ensured.cameraConfig.streamType ?? 'mjpeg',
+    mode: ensured.streamConfig.mode || 'mjpeg',
+  });
+
+  if (isCameraPipOpen() && cameraPipWindow) {
+    cameraPipWindow.show();
+    cameraPipWindow.focus();
+    return { success: true };
+  }
+
+  const bounds = loadCameraPipBounds();
+  cameraPipPinned = true;
+
+  const win = new BrowserWindow({
+    x: bounds.x,
+    y: bounds.y,
+    width: bounds.width,
+    height: bounds.height,
+    minWidth: 240,
+    minHeight: 150,
+    frame: false,
+    resizable: true,
+    minimizable: false,
+    maximizable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    autoHideMenuBar: true,
+    backgroundColor: '#050a0c',
+    title: `${title} — Camera PiP`,
+    webPreferences: {
+      nodeIntegration: false,
+      contextIsolation: true,
+      backgroundThrottling: false,
+    },
+  });
+
+  win.setAlwaysOnTop(true, 'floating');
+  cameraPipWindow = win;
+
+  let saveTimer: NodeJS.Timeout | null = null;
+  const scheduleBoundsSave = (): void => {
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+    }
+    saveTimer = setTimeout(() => {
+      saveCameraPipBounds(win);
+    }, 300);
+  };
+
+  win.on('move', scheduleBoundsSave);
+  win.on('resize', scheduleBoundsSave);
+
+  win.on('page-title-updated', (event, newTitle) => {
+    if (newTitle.startsWith('pip:pin:')) {
+      event.preventDefault();
+      const shouldPin = newTitle.startsWith('pip:pin:1');
+      cameraPipPinned = shouldPin;
+      if (!win.isDestroyed()) {
+        win.setAlwaysOnTop(shouldPin, 'floating');
+      }
+    }
+  });
+
+  win.on('closed', () => {
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    if (cameraPipWindow === win) {
+      cameraPipWindow = null;
+    }
+  });
+
+  await win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+  return { success: true };
+}
+
+function registerCameraPipLifecycle(deps: RouteDependencies): void {
+  if (cameraPipLifecycleRegistered) {
+    return;
+  }
+  cameraPipLifecycleRegistered = true;
+
+  getTrayService().setCameraPipHandler(() => {
+    if (isCameraPipOpen()) {
+      closeCameraPipWindow();
+    } else {
+      void openCameraPipWindow(deps);
+    }
+  });
+
+  app.on('before-quit', () => {
+    closeCameraPipWindow();
+  });
 }
