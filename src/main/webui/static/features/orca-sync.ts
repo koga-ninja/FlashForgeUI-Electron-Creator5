@@ -32,6 +32,7 @@ interface OrcaSyncStatusResponse {
   orcaRunning?: boolean;
   slots?: OrcaSyncSlot[];
   availablePresets?: string[];
+  materialMapping?: Record<string, string>;
 }
 
 interface OrcaSyncApplyResponse {
@@ -127,13 +128,68 @@ function injectStyles(): void {
     }
     .orca-sync-slot-row {
       display: grid;
-      grid-template-columns: 54px 98px 72px 1fr;
+      grid-template-columns: 52px 92px 64px 1fr auto;
       align-items: center;
-      gap: 10px;
-      padding: 8px 10px;
+      gap: 8px;
+      padding: 7px 10px;
       border-radius: 6px;
       background: rgba(255, 255, 255, 0.05);
       border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .orca-sync-all-btn {
+      padding: 4px 8px;
+      border-radius: 5px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(255, 255, 255, 0.07);
+      color: var(--text-color, #e0e0e0);
+      font-size: 0.74rem;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .orca-sync-all-btn:hover {
+      background: rgba(0, 150, 136, 0.32);
+      border-color: rgba(0, 188, 170, 0.6);
+    }
+    .orca-sync-defaults {
+      margin-top: 10px;
+      margin-bottom: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.03);
+      padding: 8px 10px;
+    }
+    .orca-sync-defaults summary {
+      cursor: pointer;
+      font-size: 0.84rem;
+      font-weight: 600;
+      user-select: none;
+    }
+    .orca-sync-defaults-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 8px;
+      max-height: 185px;
+      overflow-y: auto;
+      padding-right: 4px;
+    }
+    .orca-sync-default-row {
+      display: grid;
+      grid-template-columns: 78px 1fr;
+      align-items: center;
+      gap: 8px;
+    }
+    .orca-sync-default-label {
+      font-size: 0.8rem;
+      font-weight: 600;
+      opacity: 0.9;
+    }
+    .orca-sync-defaults-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 8px;
     }
     .orca-sync-slot-label {
       font-weight: 600;
@@ -677,10 +733,13 @@ function injectButtonAndModal(): void {
             OrcaSlicer is currently open. <strong>Sync &amp; Relaunch Orca</strong> will quick-restart it and auto-restore your open project &amp; unsaved tweaks without overwriting presets.
           </div>
           <div id="orca-sync-slots" class="orca-sync-slots"></div>
-          <label class="orca-sync-checkbox">
-            <input type="checkbox" id="orca-sync-save-mapping" checked />
-            <span>Remember material &rarr; preset mapping for future syncs</span>
-          </label>
+          <details id="orca-sync-defaults" class="orca-sync-defaults">
+            <summary>Material Defaults (auto-fill preset per material)</summary>
+            <div id="orca-sync-defaults-list" class="orca-sync-defaults-list"></div>
+            <div class="orca-sync-defaults-actions">
+              <button id="orca-sync-save-defaults" class="secondary-btn" type="button" style="padding: 5px 10px; font-size: 0.8rem;">Save Defaults</button>
+            </div>
+          </details>
           <label id="orca-sync-preserve-wrap" class="orca-sync-checkbox hidden" style="margin-top: 8px;">
             <input type="checkbox" id="orca-sync-preserve-project" checked />
             <span>Preserve open project &amp; auto-restore (skips Save/Discard preset prompt)</span>
@@ -711,6 +770,9 @@ function injectButtonAndModal(): void {
     });
     document.getElementById('orca-sync-relaunch')?.addEventListener('click', () => {
       void applyOrcaSync(true);
+    });
+    document.getElementById('orca-sync-save-defaults')?.addEventListener('click', () => {
+      void saveOrcaMaterialDefaults();
     });
   }
 }
@@ -792,6 +854,7 @@ async function loadOrcaSyncStatus(): Promise<void> {
       const select = document.createElement('select');
       select.className = 'orca-sync-select';
       select.dataset.slotIndex = String(slot.slotId - 1);
+      select.dataset.materialType = slot.materialType.trim().toUpperCase();
       for (const preset of res.availablePresets) {
         const opt = document.createElement('option');
         opt.value = preset;
@@ -802,16 +865,128 @@ async function loadOrcaSyncStatus(): Promise<void> {
         select.appendChild(opt);
       }
 
+      const applyAllBtn = document.createElement('button');
+      applyAllBtn.type = 'button';
+      applyAllBtn.className = 'orca-sync-all-btn';
+      applyAllBtn.textContent = 'All';
+      applyAllBtn.title = `Apply this preset to all ${slot.materialType} slots`;
+      applyAllBtn.addEventListener('click', () => {
+        const chosenPreset = select.value;
+        const matKey = slot.materialType.trim().toUpperCase();
+        document.querySelectorAll<HTMLSelectElement>('#orca-sync-slots .orca-sync-select').forEach((other) => {
+          if (other.dataset.materialType === matKey) {
+            other.value = chosenPreset;
+          }
+        });
+        showToast(`Applied "${chosenPreset}" to all ${slot.materialType} slots`, 'info');
+      });
+
       row.appendChild(lbl);
       row.appendChild(colorCell);
       row.appendChild(matEl);
       row.appendChild(select);
+      row.appendChild(applyAllBtn);
       slotsEl.appendChild(row);
     }
+
+    renderMaterialDefaultsList(res.materialMapping ?? {}, res.availablePresets, res.slots);
   } catch (error) {
     metaEl.textContent = error instanceof Error ? error.message : 'Failed to load Orca sync status.';
   } finally {
     setButtonsDisabled(false);
+  }
+}
+
+const CORE_DEFAULT_MATERIALS = ['PLA', 'HS PLA', 'PETG', 'HS PETG', 'ASA', 'ABS', 'TPU'];
+
+function renderMaterialDefaultsList(
+  mapping: Record<string, string>,
+  availablePresets: string[],
+  slots: OrcaSyncSlot[]
+): void {
+  const listEl = document.getElementById('orca-sync-defaults-list');
+  if (!listEl) {
+    return;
+  }
+  listEl.innerHTML = '';
+
+  const materials: string[] = [...CORE_DEFAULT_MATERIALS];
+  for (const s of slots) {
+    const key = (s.materialType || '').trim().toUpperCase();
+    if (key && !materials.includes(key)) {
+      materials.push(key);
+    }
+  }
+
+  for (const mat of materials) {
+    const row = document.createElement('div');
+    row.className = 'orca-sync-default-row';
+
+    const label = document.createElement('span');
+    label.className = 'orca-sync-default-label';
+    label.textContent = mat;
+
+    const select = document.createElement('select');
+    select.className = 'orca-sync-select orca-default-select';
+    select.dataset.defaultMaterial = mat;
+
+    const currentVal = mapping[mat] || '';
+    for (const preset of availablePresets) {
+      const opt = document.createElement('option');
+      opt.value = preset;
+      opt.textContent = preset;
+      if (preset === currentVal) {
+        opt.selected = true;
+      }
+      select.appendChild(opt);
+    }
+
+    // Immediately reflect default change in any matching slot dropdowns above
+    select.addEventListener('change', () => {
+      const chosen = select.value;
+      document.querySelectorAll<HTMLSelectElement>('#orca-sync-slots .orca-sync-select').forEach((slotSel) => {
+        if (slotSel.dataset.materialType === mat) {
+          slotSel.value = chosen;
+        }
+      });
+    });
+
+    row.appendChild(label);
+    row.appendChild(select);
+    listEl.appendChild(row);
+  }
+}
+
+function collectMaterialDefaults(): Record<string, string> {
+  const mapping: Record<string, string> = {};
+  document.querySelectorAll<HTMLSelectElement>('#orca-sync-defaults-list .orca-default-select').forEach((sel) => {
+    const mat = sel.dataset.defaultMaterial;
+    if (mat && sel.value) {
+      mapping[mat] = sel.value;
+    }
+  });
+  return mapping;
+}
+
+async function saveOrcaMaterialDefaults(): Promise<void> {
+  const btn = document.getElementById('orca-sync-save-defaults') as HTMLButtonElement | null;
+  if (btn) btn.disabled = true;
+  try {
+    const mapping = collectMaterialDefaults();
+    const res = await apiRequest<{ success: boolean; error?: string }>('/api/orca-sync/mapping', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mapping }),
+    });
+    if (res.success) {
+      showToast('Material defaults saved', 'success');
+    } else {
+      showToast(res.error || 'Failed to save material defaults', 'error');
+    }
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : 'Failed to save material defaults', 'error');
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -829,7 +1004,7 @@ async function applyOrcaSync(relaunchOrca: boolean): Promise<void> {
     preset: selects[index]?.value || slot.suggestedPreset,
   }));
 
-  const saveMapping = (document.getElementById('orca-sync-save-mapping') as HTMLInputElement | null)?.checked ?? true;
+  const materialMapping = collectMaterialDefaults();
   const preserveProject =
     (document.getElementById('orca-sync-preserve-project') as HTMLInputElement | null)?.checked ?? true;
   setButtonsDisabled(true);
@@ -842,7 +1017,7 @@ async function applyOrcaSync(relaunchOrca: boolean): Promise<void> {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         slots: slotsPayload,
-        saveMapping,
+        materialMapping,
         relaunchOrca,
         preserveProject,
         machineName: currentStatus.machineName,

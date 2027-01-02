@@ -252,6 +252,14 @@ function mapMaterialToPreset(
       }
     }
   }
+
+  // Prefer C5 Baseline - <MAT> over Generic @System when available
+  const baseMat = key.replace(/^HS\s+/, '').replace(/\s+(MATTE|SILK|PRO|\+)$/, '').trim();
+  const c5Baseline = pick(`C5 Baseline - ${baseMat}`);
+  if (c5Baseline) {
+    return c5Baseline;
+  }
+
   return pick(mapping.DEFAULT) || availablePresets[0] || 'Generic PLA @System';
 }
 
@@ -353,47 +361,14 @@ async function forceCloseOrcaSlicer(maxWaitMs = 8000): Promise<boolean> {
   return false;
 }
 
-function patchActiveOrcaRecoveryConfig(
-  conf: OrcaConfData,
-  normalizedSlots: OrcaSlotSelection[]
-): boolean {
-  const backupPathRaw = conf.app?.last_backup_path;
-  if (!backupPathRaw || typeof backupPathRaw !== 'string') {
-    return false;
-  }
-  const backupDir = path.normalize(backupPathRaw);
-  if (!fs.existsSync(backupDir) || !fs.existsSync(path.join(backupDir, 'lock.txt'))) {
-    return false;
-  }
-
-  let newestConfig: { fullPath: string; mtimeMs: number } | null = null;
+function patchProjectSettingsJson(raw: string, normalizedSlots: OrcaSlotSelection[]): string | null {
   try {
-    for (const entry of fs.readdirSync(backupDir)) {
-      if (!/^_temp_\d+\.config$/i.test(entry)) {
-        continue;
-      }
-      const fullPath = path.join(backupDir, entry);
-      const stat = fs.statSync(fullPath);
-      if (!newestConfig || stat.mtimeMs > newestConfig.mtimeMs) {
-        newestConfig = { fullPath, mtimeMs: stat.mtimeMs };
-      }
-    }
-  } catch {
-    return false;
-  }
-
-  if (!newestConfig) {
-    return false;
-  }
-
-  try {
-    const raw = fs.readFileSync(newestConfig.fullPath, 'utf8');
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     const existingIds = Array.isArray(parsed.filament_settings_id)
       ? (parsed.filament_settings_id as string[])
       : null;
     if (!existingIds || existingIds.length === 0) {
-      return false;
+      return null;
     }
 
     // Preserve exact array length so we never mismatch Orca's per-filament parameter arrays
@@ -419,27 +394,189 @@ function patchActiveOrcaRecoveryConfig(
     updateStringArray('filament_settings_id', presets);
     updateStringArray('filament_type', types);
 
-    fs.writeFileSync(newestConfig.fullPath, `${JSON.stringify(parsed, null, '\t')}\n`, 'utf8');
+    return `${JSON.stringify(parsed, null, '\t')}\n`;
+  } catch {
+    return null;
+  }
+}
+
+function encodePowerShellCommand(script: string): string {
+  return Buffer.from(script, 'utf16le').toString('base64');
+}
+
+async function patchRecoveryArchive3mf(
+  backupDir: string,
+  normalizedSlots: OrcaSlotSelection[]
+): Promise<boolean> {
+  if (process.platform !== 'win32') {
+    return false;
+  }
+  const archivePath = path.join(backupDir, '.3mf');
+  if (!fs.existsSync(archivePath)) {
+    return false;
+  }
+
+  const tmpJsonPath = path.join(os.tmpdir(), `c5-orca-proj-${Date.now()}.json`);
+  try {
+    // 1. Extract Metadata/project_settings.config from .3mf into a temp file
+    const extractScript = `
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$z = [System.IO.Compression.ZipFile]::OpenRead(${JSON.stringify(archivePath)})
+try {
+  $entry = $z.GetEntry('Metadata/project_settings.config')
+  if (-not $entry) { exit 2 }
+  $sr = New-Object System.IO.StreamReader($entry.Open(), [System.Text.Encoding]::UTF8)
+  try {
+    $txt = $sr.ReadToEnd()
+  } finally {
+    $sr.Close()
+  }
+  [System.IO.File]::WriteAllText(${JSON.stringify(tmpJsonPath)}, $txt, (New-Object System.Text.UTF8Encoding($false)))
+} finally {
+  $z.Dispose()
+}
+`;
+    await execFileAsync(
+      'powershell.exe',
+      ['-NoProfile', '-WindowStyle', 'Hidden', '-EncodedCommand', encodePowerShellCommand(extractScript)],
+      { timeout: 10000 }
+    );
+
+    if (!fs.existsSync(tmpJsonPath)) {
+      return false;
+    }
+
+    // 2. Patch JSON cleanly in Node.js
+    const original = fs.readFileSync(tmpJsonPath, 'utf8');
+    const patched = patchProjectSettingsJson(original, normalizedSlots);
+    if (!patched) {
+      return false;
+    }
+    fs.writeFileSync(tmpJsonPath, patched, 'utf8');
+
+    // 3. Replace Metadata/project_settings.config inside the .3mf archive
+    const replaceScript = `
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$z = [System.IO.Compression.ZipFile]::Open(${JSON.stringify(archivePath)}, [System.IO.Compression.ZipArchiveMode]::Update)
+try {
+  $existing = $z.GetEntry('Metadata/project_settings.config')
+  if ($existing) { $existing.Delete() }
+  $newEntry = $z.CreateEntry('Metadata/project_settings.config', [System.IO.Compression.CompressionLevel]::Optimal)
+  $bytes = [System.IO.File]::ReadAllBytes(${JSON.stringify(tmpJsonPath)})
+  $s = $newEntry.Open()
+  try {
+    $s.Write($bytes, 0, $bytes.Length)
+  } finally {
+    $s.Close()
+  }
+} finally {
+  $z.Dispose()
+}
+`;
+    await execFileAsync(
+      'powershell.exe',
+      ['-NoProfile', '-WindowStyle', 'Hidden', '-EncodedCommand', encodePowerShellCommand(replaceScript)],
+      { timeout: 10000 }
+    );
+
     return true;
   } catch {
     return false;
+  } finally {
+    try {
+      if (fs.existsSync(tmpJsonPath)) {
+        fs.unlinkSync(tmpJsonPath);
+      }
+    } catch {
+      // ignore temp cleanup error
+    }
   }
+}
+
+async function patchActiveOrcaRecoveryConfig(
+  conf: OrcaConfData,
+  normalizedSlots: OrcaSlotSelection[]
+): Promise<boolean> {
+  const backupPathRaw = conf.app?.last_backup_path;
+  if (!backupPathRaw || typeof backupPathRaw !== 'string') {
+    return false;
+  }
+  const backupDir = path.normalize(backupPathRaw);
+  if (!fs.existsSync(backupDir) || !fs.existsSync(path.join(backupDir, 'lock.txt'))) {
+    return false;
+  }
+
+  let patchedAny = false;
+
+  // Patch Metadata/project_settings.config inside the hidden .3mf archive (what Orca Restore actually loads)
+  if (await patchRecoveryArchive3mf(backupDir, normalizedSlots)) {
+    patchedAny = true;
+  }
+
+  // Also patch all _temp_*.config snapshots in the backup dir so everything stays consistent
+  try {
+    for (const entry of fs.readdirSync(backupDir)) {
+      if (!/^_temp_\d+\.config$/i.test(entry)) {
+        continue;
+      }
+      const fullPath = path.join(backupDir, entry);
+      const raw = fs.readFileSync(fullPath, 'utf8');
+      const patched = patchProjectSettingsJson(raw, normalizedSlots);
+      if (patched) {
+        fs.writeFileSync(fullPath, patched, 'utf8');
+        patchedAny = true;
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  return patchedAny;
 }
 
 /**
  * One-shot Windows UI Automation watcher scoped strictly to this single sync relaunch.
- * Waits up to maxWaitMs for OrcaSlicer's startup recovery dialog and clicks its Restore button,
+ * Waits up to maxWaitMs for OrcaSlicer's startup recovery dialog and clicks its Restore button
+ * (supporting both native UIA buttons and wxWidgets custom ScalableButton controls),
  * then exits immediately. Never runs on normal launches or real power-loss recoveries.
  */
-function triggerOneShotOrcaRestoreClick(maxWaitMs = 15000): void {
+function triggerOneShotOrcaRestoreClick(maxWaitMs = 25000): void {
   if (process.platform !== 'win32') {
     return;
   }
 
+  const logPath = path.join(app.getPath('userData'), 'logs', 'orca-restore-last.log');
   const psScript = `
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class OrcaClickHelper {
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, UIntPtr dwExtraInfo);
+  public static void ClickAt(int x, int y) {
+    SetCursorPos(x, y);
+    System.Threading.Thread.Sleep(40);
+    mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
+    System.Threading.Thread.Sleep(40);
+    mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+  }
+}
+"@
+$logPath = ${JSON.stringify(logPath)}
+function Write-Log([string]$msg) {
+  try {
+    $dir = [System.IO.Path]::GetDirectoryName($logPath)
+    if ($dir -and -not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    Add-Content -Path $logPath -Value "$(Get-Date -Format 'HH:mm:ss.fff') $msg"
+  } catch {}
+}
+try { Set-Content -Path $logPath -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') Watcher started (window=${maxWaitMs}ms)" } catch {}
 $deadline = [DateTime]::UtcNow.AddMilliseconds(${maxWaitMs})
+$loggedWindows = @{}
 while ([DateTime]::UtcNow -lt $deadline) {
   Start-Sleep -Milliseconds 350
   $pids = @(Get-Process -Name 'orca-slicer' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
@@ -449,55 +586,94 @@ while ([DateTime]::UtcNow -lt $deadline) {
     [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
     [System.Windows.Automation.ControlType]::Window
   )
-  $windows = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)
-  foreach ($w in $windows) {
+  $topWindows = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)
+  foreach ($w in $topWindows) {
     try {
       if ($pids -notcontains $w.Current.ProcessId) { continue }
-      $childWins = @($w)
+      $candidates = @($w)
       $subWins = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $winCond)
-      foreach ($sw in $subWins) { $childWins += $sw }
-      foreach ($dlg in $childWins) {
-        $textCond = New-Object System.Windows.Automation.PropertyCondition(
-          [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-          [System.Windows.Automation.ControlType]::Text
-        )
-        $texts = $dlg.FindAll([System.Windows.Automation.TreeScope]::Descendants, $textCond)
-        $blob = ($dlg.Current.Name + ' ')
-        foreach ($t in $texts) { $blob += ($t.Current.Name + ' ') }
-        if ($blob -notmatch '(?i)restore|recover|backup|unexpected|abnormal|previous project') { continue }
-        $btnCond = New-Object System.Windows.Automation.PropertyCondition(
-          [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-          [System.Windows.Automation.ControlType]::Button
-        )
-        $btns = $dlg.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
-        $targetBtn = $null
-        foreach ($b in $btns) {
-          if ($b.Current.Name -match '(?i)^restore$|restore') { $targetBtn = $b; break }
+      foreach ($sw in $subWins) { $candidates += $sw }
+      foreach ($dlg in $candidates) {
+        $all = $dlg.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+        $names = New-Object System.Collections.Generic.List[string]
+        $dlgTitle = $dlg.Current.Name
+        if ($dlgTitle) { $names.Add($dlgTitle) }
+        foreach ($el in $all) {
+          $n = $el.Current.Name
+          if ($n) { $names.Add($n) }
         }
-        if (-not $targetBtn) {
-          foreach ($b in $btns) {
-            if ($b.Current.Name -match '(?i)^yes$|^ok$') { $targetBtn = $b; break }
+        $blob = ($names -join ' ')
+        $isRecovery = ($blob -match '(?i)restore|recover|backup|unexpected|abnormal|previous project|last time|crashed')
+        if (-not $isRecovery) { continue }
+        if (-not $loggedWindows.ContainsKey($dlgTitle)) {
+          $loggedWindows[$dlgTitle] = $true
+          Write-Log "Matched dialog='$dlgTitle' sample='$($blob.Substring(0, [Math]::Min(240, $blob.Length)))'"
+        }
+        $target = $null
+        foreach ($el in $all) {
+          $n = ($el.Current.Name + '').Trim()
+          if ($n -match '(?i)^restore$' -or $n -match '(?i)^restore\b') {
+            $rect = $el.Current.BoundingRectangle
+            if ($rect.Width -gt 20 -and $rect.Height -gt 12 -and $rect.Width -lt 320) {
+              $target = $el
+              break
+            }
           }
         }
-        if ($targetBtn) {
-          $inv = $targetBtn.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-          if ($inv) {
-            $inv.Invoke()
-            exit 0
+        if (-not $target) {
+          foreach ($el in $all) {
+            $n = ($el.Current.Name + '').Trim()
+            if ($n -match '(?i)^yes$|^ok$') {
+              $rect = $el.Current.BoundingRectangle
+              if ($rect.Width -gt 20 -and $rect.Height -gt 12 -and $rect.Width -lt 260) {
+                $target = $el
+                break
+              }
+            }
           }
+        }
+        if ($target) {
+          Write-Log "Clicking target='$($target.Current.Name)' type='$($target.Current.ControlType.ProgrammaticName)'"
+          $invoked = $false
+          try {
+            $pat = $null
+            if ($target.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pat)) {
+              $pat.Invoke()
+              $invoked = $true
+              Write-Log "Invoked via UIA InvokePattern"
+            }
+          } catch {}
+          if (-not $invoked) {
+            $rect = $target.Current.BoundingRectangle
+            $cx = [int]($rect.X + ($rect.Width / 2))
+            $cy = [int]($rect.Y + ($rect.Height / 2))
+            $prevPos = [System.Windows.Forms.Cursor]::Position
+            try { [OrcaClickHelper]::SetForegroundWindow([IntPtr]$dlg.Current.NativeWindowHandle) | Out-Null } catch {}
+            Start-Sleep -Milliseconds 60
+            [OrcaClickHelper]::ClickAt($cx, $cy)
+            Start-Sleep -Milliseconds 60
+            [OrcaClickHelper]::SetCursorPos($prevPos.X, $prevPos.Y) | Out-Null
+            Write-Log "Clicked via mouse fallback at ($cx, $cy)"
+          }
+          exit 0
         }
       }
     } catch {}
   }
 }
+Write-Log "Watcher timed out without finding recovery dialog"
 `;
 
   try {
-    const child = spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psScript], {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true,
-    });
+    const child = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-WindowStyle', 'Hidden', '-EncodedCommand', encodePowerShellCommand(psScript)],
+      {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      }
+    );
     child.unref();
   } catch {
     // Non-fatal: user can simply click Restore manually
@@ -554,6 +730,12 @@ export function registerOrcaSyncRoutes(router: Router, deps: RouteDependencies):
       }
 
       const { contextId } = contextResult;
+      // Trigger a fresh status poll so recently changed spool colors are immediately reflected
+      try {
+        await deps.backendManager.getPrinterStatus(contextId);
+      } catch {
+        // Fall back to cached status if live poll fails
+      }
       const matStatus = deps.backendManager.getMaterialStationStatus(contextId);
       if (!matStatus || !Array.isArray(matStatus.slots) || matStatus.slots.length === 0) {
         return sendErrorResponse(res, 404, 'Material station slots are not available on the active printer');
@@ -585,7 +767,30 @@ export function registerOrcaSyncRoutes(router: Router, deps: RouteDependencies):
         orcaRunning,
         slots,
         availablePresets,
+        materialMapping: mapping,
       });
+    } catch (error) {
+      const appError = toAppError(error);
+      return sendErrorResponse(res, 500, appError.message);
+    }
+  });
+
+  router.post('/orca-sync/mapping', (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as { mapping?: Record<string, string> };
+      if (!body.mapping || typeof body.mapping !== 'object') {
+        return sendErrorResponse(res, 400, 'Missing mapping object');
+      }
+      const current = loadMaterialMapping();
+      for (const [rawKey, rawVal] of Object.entries(body.mapping)) {
+        const k = rawKey.trim().toUpperCase();
+        const v = typeof rawVal === 'string' ? rawVal.trim() : '';
+        if (k && v) {
+          current[k] = v;
+        }
+      }
+      saveMaterialMapping(current);
+      return res.json({ success: true, materialMapping: current });
     } catch (error) {
       const appError = toAppError(error);
       return sendErrorResponse(res, 500, appError.message);
@@ -597,6 +802,7 @@ export function registerOrcaSyncRoutes(router: Router, deps: RouteDependencies):
       const body = (req.body ?? {}) as {
         slots?: OrcaSlotSelection[];
         saveMapping?: boolean;
+        materialMapping?: Record<string, string>;
         relaunchOrca?: boolean;
         preserveProject?: boolean;
         machineName?: string;
@@ -650,7 +856,16 @@ export function registerOrcaSyncRoutes(router: Router, deps: RouteDependencies):
           });
       }
 
-      if (body.saveMapping) {
+      if (body.materialMapping && typeof body.materialMapping === 'object') {
+        for (const [rawKey, rawVal] of Object.entries(body.materialMapping)) {
+          const k = rawKey.trim().toUpperCase();
+          const v = typeof rawVal === 'string' ? rawVal.trim() : '';
+          if (k && v) {
+            mapping[k] = v;
+          }
+        }
+        saveMaterialMapping(mapping);
+      } else if (body.saveMapping) {
         for (const s of selections) {
           if (s.materialType && s.preset && !s.isEmpty) {
             mapping[s.materialType.trim().toUpperCase()] = s.preset;
@@ -696,12 +911,12 @@ export function registerOrcaSyncRoutes(router: Router, deps: RouteDependencies):
       const { md5 } = writeOrcaConf(conf);
       const patchedRecovery =
         relaunchOrca && wasRunning && preserveProject
-          ? patchActiveOrcaRecoveryConfig(conf, normalizedSlots)
+          ? await patchActiveOrcaRecoveryConfig(conf, normalizedSlots)
           : false;
       const relaunched = relaunchOrca ? await launchOrcaSlicer(detectedExePath) : false;
 
       if (relaunched && wasRunning && preserveProject) {
-        triggerOneShotOrcaRestoreClick(15000);
+        triggerOneShotOrcaRestoreClick(25000);
       }
 
       return res.json({
